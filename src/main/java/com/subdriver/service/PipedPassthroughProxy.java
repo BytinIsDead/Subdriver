@@ -43,7 +43,7 @@ public final class PipedPassthroughProxy {
     private static final Logger log = LoggerFactory.getLogger(PipedPassthroughProxy.class);
     private static final Pattern DIRECT_STREAM = Pattern.compile("^/streams/([^/]+)/?$");
     private static final Set<String> COLLECTION_FIELDS = Set.of(
-            "items", "relatedStreams", "videos", "streams", "results", "feed"
+            "items", "relatedStreams", "content", "videos", "streams", "results", "feed"
     );
     private static final Set<String> PASSTHROUGH_RESPONSE_HEADERS = Set.of(
             "content-type", "cache-control", "etag", "last-modified", "expires", "vary", "location", "retry-after"
@@ -358,14 +358,20 @@ public final class PipedPassthroughProxy {
     }
 
     private static boolean isCollectionPath(String path) {
-        return path.equals("/search") || path.startsWith("/search/")
+        // RSS feeds are XML and comment pages hold no filterable video items.
+        if (path.equals("/feed/rss") || path.equals("/feed/unauthenticated/rss")
+                || path.startsWith("/rss/") || path.startsWith("/nextpage/comments/")) {
+            return false;
+        }
+        return path.equals("/search")
                 || path.equals("/feed") || path.startsWith("/feed/")
                 || path.startsWith("/channel/")
                 || path.startsWith("/c/")
                 || path.startsWith("/user/")
-                || path.equals("/trending") || path.startsWith("/trending/")
+                || path.startsWith("/@/")
+                || path.equals("/channels/tabs")
+                || path.equals("/trending")
                 || path.startsWith("/playlists/")
-                || path.startsWith("/playlist/")
                 || path.startsWith("/nextpage/")
                 || path.equals("/subscriptions") || path.startsWith("/subscriptions/");
     }

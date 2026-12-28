@@ -5,6 +5,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.subdriver.config.AppConfig;
+import com.subdriver.db.Database;
+import com.subdriver.model.HealthStatus;
+import com.subdriver.model.UpstreamInstance;
+import com.subdriver.repository.UpstreamInstanceRepository;
+import com.subdriver.service.UpstreamService;
 import com.subdriver.util.Json;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,6 +45,8 @@ class SubdriverIntegrationTest {
     private static final String ADMIN_PASSWORD = "admin-pass-123";
     private static final String MEMBER_PASSWORD = "member-pass-123";
     private static final String PLAIN_STREAM_JSON = "{ \"title\" : \"Plain video\" , \"uploader\" : \"Good Channel\" , \"uploaderUrl\" : \"/channel/UCgood\" , \"duration\" : 300 }";
+    private static final String RSS_FEED = "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Test feed</title></feed>";
+    private static final String SPONSORS_JSON = "{\"hash\":\"abc\",\"segments\":[]}";
     private static final String RAW_SUGGESTIONS_JSON = "[ \"alpha\" , \"beta\" ]";
 
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -57,6 +64,34 @@ class SubdriverIntegrationTest {
                 base = "http://127.0.0.1:" + app.port();
                 runFlow(primary, backup);
             }
+        }
+    }
+
+    @Test
+    void healthCheckRejectsHtmlFrontend(@TempDir Path tempDir) throws Exception {
+        HttpServer frontend = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        frontend.createContext("/", exchange -> {
+            byte[] bytes = "<!doctype html><title>Piped frontend</title>".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/html");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        frontend.start();
+        try (Database database = Database.open(tempDir.resolve("health.db").toString())) {
+            UpstreamInstanceRepository repository = new UpstreamInstanceRepository(database);
+            UpstreamInstance inserted = repository.insert("Frontend", "http://127.0.0.1:" + frontend.getAddress().getPort(), 10, true);
+            HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+            UpstreamService service = new UpstreamService(repository, httpClient, Duration.ofSeconds(2));
+
+            UpstreamInstance checked = service.check(inserted.id());
+
+            assertEquals(HealthStatus.DOWN, checked.healthStatus());
+            assertNotNull(checked.lastError());
+            assertTrue(checked.lastError().contains("API URL"), checked.lastError());
+        } finally {
+            frontend.stop(0);
         }
     }
 
@@ -345,6 +380,34 @@ class SubdriverIntegrationTest {
         assertEquals(List.of("Allowed video", "Regular video 2"), titles(json(playlist).get("relatedStreams")));
         assertEquals("1", playlist.headers().firstValue("X-Subdriver-Filtered").orElse(""));
 
+        // Piped serves channel tabs under /channels/tabs as {"content": [...]}.
+        Response channelTabs = call("GET", "/channels/tabs?data=abc", null, kidToken);
+        assertEquals(200, channelTabs.status(), channelTabs.body());
+        assertEquals(List.of("Allowed video", "Regular video 2"), titles(json(channelTabs).get("content")));
+        assertEquals("2", channelTabs.headers().firstValue("X-Subdriver-Filtered").orElse(""));
+        assertEquals("data=abc", backup.lastQuery("/channels/tabs"));
+
+        // Handle-based channel URLs return the same Channel object as /channel/{id}.
+        Response handleChannel = call("GET", "/@/goodhandle", null, kidToken);
+        assertEquals(200, handleChannel.status(), handleChannel.body());
+        assertEquals(List.of("Allowed video"), titles(json(handleChannel).get("relatedStreams")));
+        assertEquals("2", handleChannel.headers().firstValue("X-Subdriver-Filtered").orElse(""));
+
+        // RSS feeds and the other raw Piped routes must not be parsed as JSON collections.
+        Response rss = call("GET", "/feed/rss?authToken=abc&filter=videos", null, kidToken);
+        assertEquals(200, rss.status(), rss.body());
+        assertEquals(RSS_FEED, rss.body(), "RSS feeds must pass through as XML.");
+        assertTrue(rss.headers().firstValue("X-Subdriver-Filtered").isEmpty());
+
+        Response sponsors = call("GET", "/sponsors/okvid?category=sponsor", null, kidToken);
+        assertEquals(200, sponsors.status(), sponsors.body());
+        assertEquals(SPONSORS_JSON, sponsors.body());
+        assertTrue(sponsors.headers().firstValue("X-Subdriver-Filtered").isEmpty());
+
+        Response clip = call("GET", "/clips/clip123", null, kidToken);
+        assertEquals(200, clip.status(), clip.body());
+        assertEquals("{\"videoId\":\"okvid\"}", clip.body());
+
         // --- Optional upstream token is forwarded only to Piped --------------------------
         Response linkToken = call("PATCH", "/subdriver/api/profiles/" + kidId,
                 node("{\"upstreamToken\":\"piped-upstream-token\"}"), adminToken);
@@ -590,6 +653,11 @@ class SubdriverIntegrationTest {
                 case "/feed" -> respond(exchange, 200, FEED_JSON, "application/json");
                 case "/channel/UCgood" -> respond(exchange, 200, CHANNEL_JSON, "application/json");
                 case "/playlists/PL1" -> respond(exchange, 200, PLAYLIST_JSON, "application/json");
+                case "/channels/tabs" -> respond(exchange, 200, CHANNEL_TABS_JSON, "application/json");
+                case "/@/goodhandle" -> respond(exchange, 200, CHANNEL_JSON, "application/json");
+                case "/feed/rss" -> respond(exchange, 200, RSS_FEED, "application/atom+xml");
+                case "/sponsors/okvid" -> respond(exchange, 200, SPONSORS_JSON, "application/json");
+                case "/clips/clip123" -> respond(exchange, 200, "{\"videoId\":\"okvid\"}", "application/json");
                 case "/streams/okvid" -> respond(exchange, 200, OK_STREAM_JSON, "application/json");
                 case "/streams/plainvid" -> respond(exchange, 200, PLAIN_STREAM_JSON, "application/json");
                 case "/streams/blockedvid" -> respond(exchange, 200,
@@ -659,6 +727,15 @@ class SubdriverIntegrationTest {
                   {"type":"stream","url":"/watch?v=badchan1","title":"Normal title","uploaderName":"Bad Channel","uploaderUrl":"/channel/UCbad","duration":300},
                   {"type":"stream","url":"/watch?v=regular2","title":"Regular video 2","uploaderName":"Good Channel","uploaderUrl":"/channel/UCgood","duration":300}
                 ]}
+                """;
+
+        private static final String CHANNEL_TABS_JSON = """
+                {"content":[
+                  {"type":"stream","url":"/watch?v=allowed1","title":"Allowed video","uploaderName":"Good Channel","uploaderUrl":"/channel/UCgood","duration":300},
+                  {"type":"stream","url":"/watch?v=restrict1","title":"Restricted video","uploaderName":"Good Channel","uploaderUrl":"/channel/UCgood","duration":300,"restricted":true},
+                  {"type":"stream","url":"/watch?v=badchan1","title":"Normal title","uploaderName":"Bad Channel","uploaderUrl":"/channel/UCbad","duration":300},
+                  {"type":"stream","url":"/watch?v=regular2","title":"Regular video 2","uploaderName":"Good Channel","uploaderUrl":"/channel/UCgood","duration":300}
+                ],"nextpage":null}
                 """;
 
         private static final String OK_STREAM_JSON = """

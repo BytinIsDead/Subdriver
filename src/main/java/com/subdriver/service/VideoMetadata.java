@@ -225,7 +225,7 @@ public final class VideoMetadata {
             return candidates;
         }
         for (String field : List.of("uploaderUrl", "uploaderName", "uploader", "channelId", "channelUrl",
-                "channelName", "author", "authorUrl")) {
+                "channelName", "author", "authorUrl", "name")) {
             addCandidate(candidates, text(node, field));
         }
 

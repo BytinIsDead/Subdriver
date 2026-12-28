@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
@@ -119,7 +120,14 @@ public final class UpstreamService {
             HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
             latencyMs = elapsedMillis(started);
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                status = HealthStatus.UP;
+                String body = new String(response.body(), StandardCharsets.UTF_8).trim();
+                if ("OK".equals(body)) {
+                    status = HealthStatus.UP;
+                } else {
+                    status = HealthStatus.DOWN;
+                    error = "Health check returned HTTP " + response.statusCode()
+                            + " but not the Piped OK reply. Use the Piped API URL, not the frontend URL.";
+                }
             } else {
                 status = HealthStatus.DOWN;
                 error = "Health check returned HTTP " + response.statusCode() + ".";

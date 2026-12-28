@@ -149,7 +149,7 @@
                 </tbody>
               </table>
             </div>
-            <p class="fineprint">“Mature” means an explicit mature category label. Keyword and channel blocklists apply on top of every tier. Shorts checks use the <code>isShort</code> flag or a duration of 1–60 seconds.</p>
+            <p class="fineprint">“Mature” means an explicit mature category label. Keyword and channel blocklists apply on top of every tier. Shorts checks use the <code>isShort</code> flag or a duration of 1–60 seconds. Standard Piped stream JSON has no <code>restricted</code> field, so the Restricted rule applies only when an upstream instance supplies one (<code>restricted</code>, <code>ageRestricted</code>, or <code>isRestricted</code>).</p>
           </section>
         </div>
       </section>
@@ -233,7 +233,7 @@
       <label class="field">
         <span>Base URL</span>
         <input id="instance-url" inputmode="url" placeholder="https://piped.example.com" autocomplete="off" spellcheck="false" required>
-        <small>The Piped API root. Subdriver appends paths such as <code>/streams/{id}</code> to it.</small>
+        <small>The Piped API root, usually a host such as <code>pipedapi.example.com</code>, not the web frontend. Subdriver appends paths such as <code>/streams/{id}</code> to it.</small>
       </label>
       <div class="field-row">
         <label class="field">

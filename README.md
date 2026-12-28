@@ -147,7 +147,7 @@ These routes need an account token for an `ADMIN` account.
 | `POST` | `/subdriver/api/admin/instances/{id}/check` | Call `GET {baseUrl}/healthcheck` |
 | `POST` | `/subdriver/api/admin/instances/check` | Check all instances at once |
 
-Base URLs must use `http` or `https`, have a host, and may include a port and path. A URL without a scheme gets `https://`. Trailing slashes are removed.
+Base URLs must use `http` or `https`, have a host, and may include a port and path. A URL without a scheme gets `https://`. Trailing slashes are removed. Use the Piped API host (often `pipedapi.*`), not the web frontend. A frontend can answer `/healthcheck` with an HTML page and status 200; Subdriver marks an instance UP only when `/healthcheck` returns the plain-text reply `OK`.
 
 ## Piped passthrough
 
@@ -189,13 +189,13 @@ Enabled instances are tried by ascending `priority`, then ascending `id`. Subdri
 
   `rule` is `BLOCKED_CHANNEL`, `BLOCKED_KEYWORD`, `RESTRICTED`, `MATURE_CATEGORY`, `SHORTS`, or `LIVESTREAM`. Related videos in an allowed stream response are filtered too.
 
-- **Collections**: `/search`, `/feed`, `/feed/*`, `/channel/*`, `/c/*`, `/user/*`, `/trending`, `/playlists/*`, `/playlist/*`, `/nextpage/*`, `/subscriptions`, `/subscriptions/*`. Subdriver filters arrays under `items`, `relatedStreams`, `videos`, `streams`, `results`, and `feed`, including the root array.
-- **Other routes**, such as `/comments/{id}` and `/suggestions`, pass through unchanged.
+- **Collections**: `/search` and `/nextpage/search` (`items`); `/feed` and `/feed/unauthenticated` (root array); `/channel/{id}`, `/c/{name}`, `/user/{name}`, `/@/{handle}`, `/nextpage/channel/{id}`, `/playlists/{id}`, and `/nextpage/playlists/{id}` (`relatedStreams`); `/channels/tabs` (`content`); `/trending` (root array); `/subscriptions` and `/subscriptions/unauthenticated` (root array of channels). Subdriver filters arrays under `items`, `relatedStreams`, `content`, `videos`, `streams`, `results`, and `feed`, including a root array.
+- **Raw routes**: `/comments/{id}`, `/nextpage/comments/{id}`, `/suggestions`, `/opensearch/suggestions`, `/sponsors/{id}`, `/clips/{id}`, `/dearrow`, `/healthcheck`, `/config`, `/version`, `/feed/rss`, `/feed/unauthenticated/rss`, and `/rss/playlists/{id}` pass through unchanged.
 - If nothing is removed, the original response bytes are sent back.
 - If an intercepted response is not valid JSON, Subdriver returns `502 UPSTREAM_INVALID_JSON`. It does not pass unchecked content.
 - If items are removed, the response has `X-Subdriver-Filtered: <count>`.
 
-GET routes are listed by Piped namespace. POST, PUT, PATCH, and DELETE use one wildcard handler.
+GET routes follow the Piped Backend route table. POST, PUT, PATCH, and DELETE use one wildcard handler.
 
 ### Age tiers
 
@@ -214,6 +214,12 @@ GET routes are listed by Piped namespace. POST, PUT, PATCH, and DELETE use one w
 - Channel entries may be an ID (`UC...`), a channel URL, an `@handle`, or an uploader name. URLs are reduced to the handle or ID, so a block on `youtube.com/channel/UCbad` also matches `/channel/UCbad` in responses.
 - Blocklists apply to every tier. Feed cleanup toggles only remove items from collections. They never block a direct stream.
 
+Limits of stock Piped data:
+
+- Public Piped stream responses do not include a `restricted` field. The `RESTRICTED` rule runs only when an instance supplies `restricted`, `ageRestricted`, or `isRestricted`.
+- List items have no `category` or `livestream` field, and their type is always `stream`. The mature-category rule applies only to responses that include `category`, such as a full `/streams/{id}` response. In list items, a livestream is detected by a negative duration; `isShort` is supplied by Piped for Shorts.
+- On stock Piped, an age-restricted video can fail upstream (Piped error 152/18). After failover, Subdriver returns `502 UPSTREAM_UNAVAILABLE`; it cannot return `403` without an upstream flag.
+
 ## Tests
 
 ```bash
@@ -221,7 +227,7 @@ GET routes are listed by Piped namespace. POST, PUT, PATCH, and DELETE use one w
 ```
 
 - `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
-- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks, PIN login, failover, filtering, direct `403` responses, progress, watched filtering, upstream tokens, profile edits, logout, and token revocation.
+- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, and token revocation.
 
 ## Limits and security
 
@@ -232,3 +238,12 @@ GET routes are listed by Piped namespace. POST, PUT, PATCH, and DELETE use one w
 - Account passwords and PINs use PBKDF2 hashes. Bearer tokens use SHA-256 hashes.
 - All SQL uses prepared statements. The admin page inserts data as text, not HTML.
 - Deleting a profile also deletes its rules, progress, upstream token, and auth tokens.
+
+## Piped API references
+
+These sources define the HTTP contract used for routing and field names. No Piped or NewPipe code is copied into Subdriver.
+
+- Piped Backend route table: [ServerLauncher.java](https://github.com/TeamPiped/Piped-Backend/blob/master/src/main/java/me/kavin/piped/server/ServerLauncher.java)
+- Piped response models: [Streams.java](https://github.com/TeamPiped/Piped-Backend/blob/master/src/main/java/me/kavin/piped/utils/obj/Streams.java), [StreamItem.java](https://github.com/TeamPiped/Piped-Backend/blob/master/src/main/java/me/kavin/piped/utils/obj/StreamItem.java), [Channel.java](https://github.com/TeamPiped/Piped-Backend/blob/master/src/main/java/me/kavin/piped/utils/obj/Channel.java)
+- Piped OpenAPI spec: [swagger.yaml](https://github.com/TeamPiped/OpenAPI/blob/main/swagger.yaml)
+- Piped API docs: [docs.piped.video/docs/api-documentation](https://docs.piped.video/docs/api-documentation)

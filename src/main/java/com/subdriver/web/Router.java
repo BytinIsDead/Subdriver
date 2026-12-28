@@ -92,18 +92,19 @@ public final class Router {
             }
             proxy.handle(ctx, principal.profile().id());
         };
-        // GET routes are registered per Piped namespace. A root GET wildcard would shadow
-        // Javalin's static file handler, because static resources are served only when no route matches.
+        // GET routes follow the Piped Backend route table (ServerLauncher). A root GET wildcard
+        // would shadow Javalin's static file handler, because static files are served only when
+        // no route matches.
         for (String exact : new String[]{
-                "/search", "/suggestions", "/feed", "/trending",
-                "/subscriptions", "/healthcheck", "/sponsorblock", "/dearrow", "/ryd"
+                "/search", "/suggestions", "/opensearch/suggestions", "/feed", "/feed/rss",
+                "/feed/unauthenticated/rss", "/trending", "/subscriptions", "/healthcheck",
+                "/config", "/version", "/dearrow", "/channels/tabs"
         }) {
             config.routes.get(exact, passthrough);
         }
         for (String prefix : new String[]{
-                "/streams", "/channel", "/c", "/user", "/playlists", "/playlist", "/comments",
-                "/nextpage", "/search", "/suggestions", "/feed", "/trending", "/subscriptions",
-                "/sponsorblock", "/dearrow", "/ryd", "/annotations", "/clip", "/hashtag"
+                "/streams", "/channel", "/c", "/user", "/@", "/playlists", "/nextpage",
+                "/feed", "/subscriptions", "/sponsors", "/clips", "/comments", "/rss"
         }) {
             config.routes.get(prefix + "/*", passthrough);
         }
