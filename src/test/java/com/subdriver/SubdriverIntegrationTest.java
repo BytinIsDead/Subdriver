@@ -59,7 +59,7 @@ class SubdriverIntegrationTest {
                     "127.0.0.1", 0, tempDir.resolve("subdriver.db").toString(),
                     List.of(primary.baseUrl(), backup.baseUrl()),
                     1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
-                    "", ""
+                    "", "", false
             );
             try (SubdriverApp app = SubdriverApp.start(config)) {
                 base = "http://127.0.0.1:" + app.port();
@@ -75,7 +75,7 @@ class SubdriverIntegrationTest {
                     "127.0.0.1", 0, tempDir.resolve("riff.db").toString(),
                     List.of(primary.baseUrl()),
                     1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
-                    "", ""
+                    "", "", false
             );
             try (SubdriverApp app = SubdriverApp.start(config)) {
                 base = "http://127.0.0.1:" + app.port();

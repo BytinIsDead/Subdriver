@@ -26,6 +26,7 @@ The build runs the tests and writes `build/libs/subdriver-0.1.0-all.jar`. That f
 | --- | --- | --- |
 | `SUBDRIVER_HOST` | `0.0.0.0` | Bind address |
 | `SUBDRIVER_PORT` | `8080` | HTTP port. `0` picks a free port |
+| `SUBDRIVER_MDNS_ENABLED` | `true` | Advertise `_subdriver._tcp.local.` with mDNS so Backflow can find this server. `false` turns it off |
 | `SUBDRIVER_DB_PATH` | `data/subdriver.db` | SQLite file. Parent folders are created |
 | `SUBDRIVER_UPSTREAM_URLS` | empty | Comma-separated Piped base URLs. Used only when the instance table is empty |
 | `SUBDRIVER_TOKEN_TTL_DAYS` | `30` | Bearer token lifetime |
@@ -38,6 +39,26 @@ The build runs the tests and writes `build/libs/subdriver-0.1.0-all.jar`. That f
 
 Instances live in SQLite. Edit them in the admin page after the first run. `SUBDRIVER_UPSTREAM_URLS` only seeds an empty table.
 
+## mDNS discovery
+
+Subdriver advertises itself on the local network with multicast DNS when `SUBDRIVER_MDNS_ENABLED` is true (the default). The advertisement uses JmDNS (Apache-2.0), UDP port 5353, and the DNS-SD service type `_subdriver._tcp.local.`.
+
+| Record | Value |
+| --- | --- |
+| Service instance | `Subdriver` (a second server on the same network gets a suffix such as `Subdriver (2)`) |
+| SRV | HTTP port from `SUBDRIVER_PORT`, or the actual bound port when the setting is `0` |
+| A / AAAA | Host name of the advertisement and the address of the bound network interface |
+| TXT `version` | `0.1.0` (server version) |
+| TXT `scheme` | `http` |
+| TXT `api` | `/subdriver/api` |
+| TXT `health` | `/healthz` |
+| TXT `riff` | `/riff/v1` |
+| TXT `admin` | `/admin` |
+
+Backflow should browse `_subdriver._tcp` (FQDN `_subdriver._tcp.local.`), resolve host and port, and use `http://<host>:<port>` with the TXT paths. Check `GET /subdriver/api/status` and require `name == "Subdriver"` before use.
+
+If `SUBDRIVER_HOST` is a loopback address, Subdriver does not advertise, because other devices cannot reach it. If the network does not allow multicast or mDNS setup fails, Subdriver logs a warning and keeps serving HTTP.
+
 ## Source layout
 
 ```
@@ -45,6 +66,7 @@ src/main/java/com/subdriver
   Main, SubdriverApp        startup and wiring
   config/                   environment settings
   db/                       SQLite pool and schema loader
+  discovery/                mDNS advertisement for Backflow discovery
   model/                    records and enums
   repository/               SQL for each table
   security/                 password hashing, login, bearer tokens
@@ -275,6 +297,7 @@ Limits of stock Piped data:
 - `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
 - `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, token revocation, and the Riff YouTube Music flow.
 - `RiffProviderTest` covers Bandcamp search/page parsing and SoundCloud token reuse and track mapping against a local fake API server. SoundCloud streaming needs real credentials; it is not covered by live tests.
+- `MdnsAdvertiserTest` checks the DNS-SD service type, instance name, port, and TXT fields. Live multicast discovery is not covered by the unit suite.
 
 ## Limits and security
 

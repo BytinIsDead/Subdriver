@@ -2,6 +2,7 @@ package com.subdriver;
 
 import com.subdriver.config.AppConfig;
 import com.subdriver.db.Database;
+import com.subdriver.discovery.MdnsAdvertiser;
 import com.subdriver.repository.AccountRepository;
 import com.subdriver.repository.ProfileRepository;
 import com.subdriver.repository.ProgressRepository;
@@ -20,7 +21,10 @@ import com.subdriver.service.QolFilter;
 import com.subdriver.service.UpstreamService;
 import com.subdriver.web.Router;
 import io.javalin.Javalin;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
@@ -31,10 +35,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Composition root. Builds the database, services, proxy, and Javalin server.
  */
 public final class SubdriverApp implements AutoCloseable {
+    private static final Logger log = LoggerFactory.getLogger(SubdriverApp.class);
+
     private final Javalin app;
     private final Database database;
     private final ExecutorService httpExecutor;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private MdnsAdvertiser mdns;
 
     private SubdriverApp(AppConfig config) {
         this.database = Database.open(config.databasePath());
@@ -100,11 +107,18 @@ public final class SubdriverApp implements AutoCloseable {
         SubdriverApp instance = new SubdriverApp(config);
         try {
             instance.app.start();
-            return instance;
         } catch (RuntimeException e) {
             instance.close();
             throw e;
         }
+        if (config.mdnsEnabled()) {
+            try {
+                instance.mdns = MdnsAdvertiser.start(config.host(), instance.app.port());
+            } catch (IOException | RuntimeException e) {
+                log.warn("mDNS advertisement is off: {}", e.getMessage());
+            }
+        }
+        return instance;
     }
 
     /** The actual bound port. Useful when the configured port is 0. */
@@ -118,6 +132,9 @@ public final class SubdriverApp implements AutoCloseable {
             return;
         }
         try {
+            if (mdns != null) {
+                mdns.close();
+            }
             app.stop();
         } finally {
             httpExecutor.shutdownNow();
