@@ -1,0 +1,110 @@
+package com.subdriver;
+
+import com.subdriver.config.AppConfig;
+import com.subdriver.db.Database;
+import com.subdriver.repository.AccountRepository;
+import com.subdriver.repository.ProfileRepository;
+import com.subdriver.repository.ProgressRepository;
+import com.subdriver.repository.TokenRepository;
+import com.subdriver.repository.UpstreamInstanceRepository;
+import com.subdriver.security.AuthService;
+import com.subdriver.security.PasswordHasher;
+import com.subdriver.service.AgeRatingFilter;
+import com.subdriver.service.PipedPassthroughProxy;
+import com.subdriver.service.ProfileService;
+import com.subdriver.service.QolFilter;
+import com.subdriver.service.UpstreamService;
+import com.subdriver.web.Router;
+import io.javalin.Javalin;
+
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Composition root. Builds the database, services, proxy, and Javalin server.
+ */
+public final class SubdriverApp implements AutoCloseable {
+    private final Javalin app;
+    private final Database database;
+    private final ExecutorService httpExecutor;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    private SubdriverApp(AppConfig config) {
+        this.database = Database.open(config.databasePath());
+        this.httpExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            HttpClient httpClient = HttpClient.newBuilder()
+                    .connectTimeout(config.upstreamConnectTimeout())
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .executor(httpExecutor)
+                    .build();
+
+            AccountRepository accounts = new AccountRepository(database);
+            ProfileRepository profiles = new ProfileRepository(database);
+            TokenRepository tokens = new TokenRepository(database);
+            ProgressRepository progress = new ProgressRepository(database);
+            UpstreamInstanceRepository instances = new UpstreamInstanceRepository(database);
+
+            PasswordHasher hasher = new PasswordHasher();
+            AuthService auth = new AuthService(accounts, profiles, tokens, hasher, Duration.ofDays(config.tokenTtlDays()));
+            ProfileService profileService = new ProfileService(profiles, accounts, hasher);
+            UpstreamService upstreamService = new UpstreamService(instances, httpClient, config.healthCheckTimeout());
+            upstreamService.seedFromConfig(config.upstreamUrls());
+
+            PipedPassthroughProxy proxy = new PipedPassthroughProxy(
+                    httpClient,
+                    instances,
+                    profileService,
+                    new AgeRatingFilter(),
+                    new QolFilter(),
+                    progress,
+                    config.upstreamRequestTimeout()
+            );
+            Router.Dependencies dependencies = new Router.Dependencies(
+                    config, auth, profileService, progress, upstreamService, proxy
+            );
+
+            this.app = Javalin.create(javalinConfig -> {
+                javalinConfig.jetty.host = config.host();
+                javalinConfig.jetty.port = config.port();
+                Router.configure(javalinConfig, dependencies);
+            });
+        } catch (RuntimeException e) {
+            httpExecutor.shutdownNow();
+            database.close();
+            throw e;
+        }
+    }
+
+    public static SubdriverApp start(AppConfig config) {
+        SubdriverApp instance = new SubdriverApp(config);
+        try {
+            instance.app.start();
+            return instance;
+        } catch (RuntimeException e) {
+            instance.close();
+            throw e;
+        }
+    }
+
+    /** The actual bound port. Useful when the configured port is 0. */
+    public int port() {
+        return app.port();
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            app.stop();
+        } finally {
+            httpExecutor.shutdownNow();
+            database.close();
+        }
+    }
+}

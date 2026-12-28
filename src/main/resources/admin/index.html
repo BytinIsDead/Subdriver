@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'">
+  <meta name="referrer" content="no-referrer">
+  <title>Subdriver admin</title>
+  <link rel="icon" href="/admin/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/admin/styles.css">
+</head>
+<body>
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <main id="boot-view" class="boot">
+    <div class="boot-inner" role="status">
+      <div class="spinner" aria-hidden="true"></div>
+      <span>Loading…</span>
+    </div>
+  </main>
+
+  <main id="auth-view" class="auth" hidden>
+    <section class="auth-box">
+      <div class="auth-head">
+        <span class="mark" aria-hidden="true">S</span>
+        <div>
+          <h1>Subdriver</h1>
+          <p class="auth-sub">Admin console</p>
+        </div>
+      </div>
+      <p id="auth-subtitle" class="lead">Sign in with an administrator account.</p>
+
+      <form id="setup-form" class="stack" novalidate hidden>
+        <label class="field">
+          <span>Admin username</span>
+          <input id="setup-username" name="username" autocomplete="username" pattern="[A-Za-z0-9._\-]{3,32}" maxlength="32" placeholder="admin" required>
+          <small>3 to 32 characters: letters, digits, dot, underscore, or hyphen.</small>
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="200" placeholder="At least 8 characters" required>
+        </label>
+        <label class="field">
+          <span>Confirm password</span>
+          <input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="200" placeholder="Repeat the password" required>
+        </label>
+        <button class="btn primary wide" type="submit">Create admin account</button>
+      </form>
+
+      <form id="login-form" class="stack" novalidate hidden>
+        <label class="field">
+          <span>Username</span>
+          <input id="login-username" name="username" autocomplete="username" maxlength="32" placeholder="admin" required>
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="200" placeholder="Your password" required>
+        </label>
+        <button class="btn primary wide" type="submit">Sign in</button>
+      </form>
+
+      <p class="fineprint">Backflow uses the <code>/subdriver/api</code> endpoints. This page is only for administration.</p>
+    </section>
+  </main>
+
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <a class="brand" href="/admin/index.html" aria-label="Subdriver admin home">
+        <span class="mark small" aria-hidden="true">S</span>
+        <span class="brand-name">Subdriver</span>
+        <span class="brand-tag">admin</span>
+      </a>
+      <nav class="tabs" role="tablist" aria-label="Sections">
+        <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="instances">Instances</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="household">Household</button>
+      </nav>
+      <div class="account-menu">
+        <span class="who">Signed in as <strong id="current-user">admin</strong></span>
+        <button id="logout-btn" class="btn small" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section id="tab-overview" class="tab-panel" data-panel="overview" role="tabpanel">
+        <div class="title-row">
+          <h1>Overview</h1>
+          <button id="refresh-btn" class="btn small" type="button">Refresh</button>
+        </div>
+
+        <div id="overview-alert" class="notice" hidden></div>
+        <div id="stat-grid" class="summary" aria-live="polite">
+          <article class="stat-card"><p class="stat-label">Loading</p><p class="stat-value">…</p><p class="stat-hint">Reading server state</p></article>
+        </div>
+
+        <div class="cols">
+          <section class="panel">
+            <h2>Request path</h2>
+            <ol class="plain-list">
+              <li>Backflow signs in at <code>/subdriver/api/auth/login</code> with a profile ID. It gets a profile token.</li>
+              <li>Piped routes go to the first enabled instance. A <code>5xx</code>, <code>429</code>, or connection error tries the next one.</li>
+              <li>Blocked items are removed from feeds and searches. A blocked <code>/streams/{id}</code> returns <code>403</code> with a JSON reason.</li>
+              <li>Progress is stored per profile. All devices signed in to that profile resume from the same position.</li>
+            </ol>
+          </section>
+
+          <section class="panel">
+            <h2>Age tiers</h2>
+            <div class="table-box">
+              <table class="data-table tier-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Tier</th>
+                    <th scope="col">Restricted</th>
+                    <th scope="col">Mature</th>
+                    <th scope="col">Shorts</th>
+                    <th scope="col">Live</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><span class="tier">EVERYONE</span></th>
+                    <td>Blocked</td>
+                    <td>Blocked</td>
+                    <td>Blocked</td>
+                    <td>Blocked</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><span class="tier">TEEN_13</span></th>
+                    <td>Blocked</td>
+                    <td>Blocked</td>
+                    <td>Allowed</td>
+                    <td>Allowed</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><span class="tier">MATURE_16</span></th>
+                    <td>Blocked</td>
+                    <td>Allowed</td>
+                    <td>Allowed</td>
+                    <td>Allowed</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><span class="tier">UNRESTRICTED_18</span></th>
+                    <td>Allowed</td>
+                    <td>Allowed</td>
+                    <td>Allowed</td>
+                    <td>Allowed</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="fineprint">“Mature” means an explicit mature category label. Keyword and channel blocklists apply on top of every tier. Shorts checks use the <code>isShort</code> flag or a duration of 1–60 seconds.</p>
+          </section>
+        </div>
+      </section>
+
+      <section id="tab-instances" class="tab-panel" data-panel="instances" role="tabpanel" hidden>
+        <div class="title-row">
+          <h1>Instances</h1>
+          <div class="actions">
+            <button id="check-all-btn" class="btn small" type="button">Check all</button>
+            <button id="add-instance-btn" class="btn small primary" type="button">Add instance</button>
+          </div>
+        </div>
+        <p class="lead">Enabled instances are tried in priority order. Lower numbers go first.</p>
+        <div id="instance-list" aria-live="polite">
+          <p class="fineprint">Loading instances…</p>
+        </div>
+      </section>
+
+      <section id="tab-household" class="tab-panel" data-panel="household" role="tabpanel" hidden>
+        <div class="title-row">
+          <h1>Household</h1>
+          <button id="add-profile-btn" class="btn small primary" type="button">New profile</button>
+        </div>
+        <p class="lead">Accounts own profiles. Profiles hold the age tier, PIN, blocklists, and feed cleanup settings.</p>
+
+        <div class="cols household-cols">
+          <section class="panel">
+            <h2>New account</h2>
+            <p class="fineprint">An account can own several profiles. Only Admin accounts can open this page.</p>
+            <form id="account-form" class="stack" novalidate>
+              <label class="field">
+                <span>Username</span>
+                <input id="account-username" autocomplete="off" maxlength="32" placeholder="e.g. sam" required>
+              </label>
+              <label class="field">
+                <span>Password</span>
+                <input id="account-password" type="password" autocomplete="new-password" minlength="8" maxlength="200" placeholder="At least 8 characters" required>
+              </label>
+              <label class="field">
+                <span>Role</span>
+                <select id="account-role">
+                  <option value="MEMBER">Member</option>
+                  <option value="ADMIN">Admin</option>
+                </select>
+                <small>Admins can open this page. Members use Backflow only.</small>
+              </label>
+              <button class="btn primary" type="submit">Create account</button>
+            </form>
+          </section>
+
+          <section class="panel">
+            <h2>Accounts</h2>
+            <p class="fineprint">Passwords are stored as PBKDF2 hashes.</p>
+            <div id="account-list" aria-live="polite">
+              <p class="fineprint">Loading accounts…</p>
+            </div>
+          </section>
+        </div>
+
+        <div class="section-head">
+          <h2>Profiles</h2>
+        </div>
+        <div id="profile-grid" aria-live="polite">
+          <p class="fineprint">Loading profiles…</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="instance-dialog" class="modal" aria-labelledby="instance-dialog-title">
+    <form id="instance-form" class="stack" novalidate>
+      <div class="modal-head">
+        <h2 id="instance-dialog-title">Add instance</h2>
+        <button type="button" class="btn small" data-close-dialog="instance-dialog">Close</button>
+      </div>
+      <input id="instance-id" type="hidden">
+      <label class="field">
+        <span>Name</span>
+        <input id="instance-name" maxlength="80" placeholder="Home Piped" autocomplete="off" required>
+      </label>
+      <label class="field">
+        <span>Base URL</span>
+        <input id="instance-url" inputmode="url" placeholder="https://piped.example.com" autocomplete="off" spellcheck="false" required>
+        <small>The Piped API root. Subdriver appends paths such as <code>/streams/{id}</code> to it.</small>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>Priority</span>
+          <input id="instance-priority" type="number" min="0" max="10000" step="1" value="100">
+          <small>Lower is tried first.</small>
+        </label>
+        <label class="check-field">
+          <input id="instance-enabled" type="checkbox" checked>
+          <span><strong>Enabled</strong><small>Use this instance for passthrough.</small></span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close-dialog="instance-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="instance-save">Add instance</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="profile-dialog" class="modal wide-modal" aria-labelledby="profile-dialog-title">
+    <form id="profile-form" class="stack" novalidate>
+      <div class="modal-head">
+        <h2 id="profile-dialog-title">New profile</h2>
+        <button type="button" class="btn small" data-close-dialog="profile-dialog">Close</button>
+      </div>
+      <input id="profile-id" type="hidden">
+
+      <div class="form-grid two">
+        <label class="field">
+          <span>Profile name</span>
+          <input id="profile-name" maxlength="60" placeholder="e.g. Kid" autocomplete="off" required>
+        </label>
+        <label class="field">
+          <span>Account</span>
+          <select id="profile-account"></select>
+          <small id="profile-account-hint">The profile belongs to this account.</small>
+        </label>
+        <label class="field">
+          <span>Profile type</span>
+          <select id="profile-type">
+            <option value="STANDARD">Standard</option>
+            <option value="KID">Kid</option>
+            <option value="ADMIN">Admin</option>
+          </select>
+          <small>A label only. The age tier controls enforcement.</small>
+        </label>
+        <label class="field">
+          <span>Age tier</span>
+          <select id="profile-tier">
+            <option value="EVERYONE">EVERYONE</option>
+            <option value="TEEN_13">TEEN_13</option>
+            <option value="MATURE_16">MATURE_16</option>
+            <option value="UNRESTRICTED_18">UNRESTRICTED_18</option>
+          </select>
+          <small id="profile-tier-hint"></small>
+        </label>
+        <label class="field">
+          <span>Profile PIN <em>optional</em></span>
+          <input id="profile-pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" autocomplete="new-password" placeholder="4 to 8 digits">
+          <small id="profile-pin-hint">4 to 8 digits. Leave blank for no PIN.</small>
+        </label>
+        <label class="check-field align-end" id="profile-clear-pin-wrap" hidden>
+          <input id="profile-clear-pin" type="checkbox">
+          <span><strong>Remove current PIN</strong><small>The profile opens without a PIN.</small></span>
+        </label>
+      </div>
+
+      <label class="field">
+        <span>Upstream Piped token <em>optional</em></span>
+        <input id="profile-token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a Piped account token">
+        <small id="profile-token-hint">Leave blank for local-only mode. The token is stored in the database and sent only to your upstream Piped instance.</small>
+      </label>
+      <label class="check-field" id="profile-clear-token-wrap" hidden>
+        <input id="profile-clear-token" type="checkbox">
+        <span><strong>Use local-only mode</strong><small>Remove the linked Piped token.</small></span>
+      </label>
+
+      <fieldset class="fieldset">
+        <legend>Feed cleanup</legend>
+        <div class="toggle-grid">
+          <label class="check-field">
+            <input id="qol-shorts" type="checkbox">
+            <span><strong>Hide Shorts</strong><small>Items flagged as Shorts.</small></span>
+          </label>
+          <label class="check-field">
+            <input id="qol-livestreams" type="checkbox">
+            <span><strong>Hide livestreams</strong><small>Live items in feeds and search.</small></span>
+          </label>
+          <label class="check-field">
+            <input id="qol-watched" type="checkbox">
+            <span><strong>Hide watched</strong><small>Videos at 90% or marked complete.</small></span>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="fieldset">
+        <legend>Content blocklists</legend>
+        <div class="form-grid two">
+          <label class="field">
+            <span>Blocked keywords</span>
+            <textarea id="profile-keywords" rows="4" placeholder="One keyword per line" spellcheck="false"></textarea>
+            <small>Title, description, tags, and channel text. Case is ignored.</small>
+          </label>
+          <label class="field">
+            <span>Blocked channels</span>
+            <textarea id="profile-channels" rows="4" placeholder="One channel ID, URL, or name per line" spellcheck="false"></textarea>
+            <small>Channel ID, URL, @handle, or uploader name.</small>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close-dialog="profile-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="profile-save">Create profile</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/admin/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,234 @@
+# Subdriver
+
+Subdriver sits between an upstream Piped API and Backflow. It forwards Piped routes, filters responses per household profile, stores playback progress, and serves a small admin page at `/admin`.
+
+It does not scrape YouTube and does not include Piped or NewPipe code. It reaches Piped only through HTTP.
+
+License: Apple Public Source License 2.0. See `LICENSE.md`.
+
+## Build and run
+
+You need JDK 21. The first build downloads dependencies from Maven Central.
+
+```bash
+./gradlew build
+SUBDRIVER_UPSTREAM_URLS="https://piped.example.com" \
+  java -jar build/libs/subdriver-0.1.0-all.jar
+```
+
+Open <http://localhost:8080/admin>. Create the first account. It becomes the admin. Then add an upstream instance in **Instances** and add viewers in **Household**.
+
+The build runs the tests and writes `build/libs/subdriver-0.1.0-all.jar`. That file contains the server, database driver, and admin files.
+
+## Settings
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `SUBDRIVER_HOST` | `0.0.0.0` | Bind address |
+| `SUBDRIVER_PORT` | `8080` | HTTP port. `0` picks a free port |
+| `SUBDRIVER_DB_PATH` | `data/subdriver.db` | SQLite file. Parent folders are created |
+| `SUBDRIVER_UPSTREAM_URLS` | empty | Comma-separated Piped base URLs. Used only when the instance table is empty |
+| `SUBDRIVER_TOKEN_TTL_DAYS` | `30` | Bearer token lifetime |
+| `SUBDRIVER_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | `5` | Connect timeout for upstream calls |
+| `SUBDRIVER_UPSTREAM_REQUEST_TIMEOUT_SECONDS` | `20` | Timeout for one upstream attempt |
+| `SUBDRIVER_HEALTH_CHECK_TIMEOUT_SECONDS` | `5` | Timeout for `/healthcheck` |
+| `SUBDRIVER_MAX_REQUEST_BYTES` | `2097152` | Largest request body |
+
+Instances live in SQLite. Edit them in the admin page after the first run. `SUBDRIVER_UPSTREAM_URLS` only seeds an empty table.
+
+## Source layout
+
+```
+src/main/java/com/subdriver
+  Main, SubdriverApp        startup and wiring
+  config/                   environment settings
+  db/                       SQLite pool and schema loader
+  model/                    records and enums
+  repository/               SQL for each table
+  security/                 password hashing, login, bearer tokens
+  service/
+    PipedPassthroughProxy   forwarding, failover, response filtering
+    AgeRatingFilter         tier and blocklist checks
+    QolFilter               Shorts, livestreams, watched videos
+    VideoMetadata           readers for Piped JSON fields
+    ProfileService          profile checks and policy assembly
+    UpstreamService         instance checks and URL cleanup
+  web/                      routes, controllers, request helpers
+src/main/resources
+  schema.sql                SQLite tables
+  admin/                    index.html, app.js, styles.css, favicon.svg
+```
+
+## Admin page
+
+`/admin` has three tabs.
+
+- **Overview**: account, profile, and instance counts; instance health; the age-tier table.
+- **Instances**: add, edit, enable, disable, delete, and health-check upstream Piped instances.
+- **Household**: create accounts, then create profiles with a type, age tier, optional PIN, optional Piped token, blocklists, and feed cleanup switches.
+
+The page stores its admin token in `localStorage`. It never stores account passwords.
+
+## API
+
+JSON routes are under `/subdriver/api`. Errors look like this:
+
+```json
+{"error": "STABLE_CODE", "message": "What went wrong."}
+```
+
+### Public and auth
+
+| Method | Path | Auth |
+| --- | --- | --- |
+| `GET` | `/subdriver/api/status` | none. Returns name, version, `setupRequired` |
+| `GET` | `/healthz` | none |
+| `POST` | `/subdriver/api/auth/register` | none for the first account; admin account token after that |
+| `POST` | `/subdriver/api/auth/login` | none. Add `profileId` and `pin` to get a profile token |
+| `GET` | `/subdriver/api/auth/me` | bearer token |
+| `POST` | `/subdriver/api/auth/logout` | bearer token. Revokes it |
+
+Usernames are 3–32 characters: letters, digits, `.`, `_`, `-`. Passwords are 8–200 characters. Passwords and PINs use PBKDF2-HMAC-SHA256. Tokens are random 256-bit values. The database stores only token hashes.
+
+### Profiles
+
+| Method | Path | Auth |
+| --- | --- | --- |
+| `GET` | `/subdriver/api/profiles` | bearer. Admin account sees all; other account tokens see their own; profile tokens see only that profile |
+| `POST` | `/subdriver/api/profiles` | account token. Admins may set `accountId` |
+| `GET` | `/subdriver/api/profiles/{id}` | bearer, if visible |
+| `PATCH` | `/subdriver/api/profiles/{id}` | account token, admin or owner |
+| `DELETE` | `/subdriver/api/profiles/{id}` | account token, admin or owner |
+
+Profile tokens cannot change profiles. PINs, token hashes, and upstream tokens are never returned.
+
+Create body:
+
+```json
+{
+  "name": "Kid",
+  "profileType": "KID",
+  "ageTier": "EVERYONE",
+  "pin": "1234",
+  "qol": {"hideShorts": true, "hideLivestreams": true, "hideWatched": true},
+  "blockedKeywords": ["prank", "spoiler"],
+  "blockedChannels": ["https://www.youtube.com/channel/UCbad", "@SomeHandle"]
+}
+```
+
+PATCH accepts any of `name`, `profileType`, `ageTier`, `pin`, `upstreamToken`, `qol`, `blockedKeywords`, and `blockedChannels`. Send an empty string for `pin` to remove the PIN, or for `upstreamToken` to remove the Piped token. Sending one blocklist replaces that list and keeps the other. Limits: 200 keywords of 100 characters, 200 channels of 200 characters.
+
+### Progress
+
+Progress routes need a profile token.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/subdriver/api/progress?limit=200` | Newest first. `limit` is 1–1000 |
+| `GET` | `/subdriver/api/progress/{videoId}` | One item |
+| `PUT` | `/subdriver/api/progress/{videoId}` | Body: `positionSeconds`, optional `durationSeconds`, optional `completed` |
+| `DELETE` | `/subdriver/api/progress/{videoId}` | Returns 204 even if no row exists |
+
+If `completed` is omitted, an item counts as complete when `durationSeconds > 0` and `positionSeconds` is at least 90% of it. Feed cleanup treats a video as watched when `completed` is true or the 90% rule holds.
+
+### Admin
+
+These routes need an account token for an `ADMIN` account.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/subdriver/api/admin/overview` | Counts, health summary, version |
+| `GET` | `/subdriver/api/admin/accounts` | Accounts with their profiles |
+| `POST` | `/subdriver/api/admin/accounts` | Body: `username`, `password`, optional `role` |
+| `GET` | `/subdriver/api/admin/instances` | Ordered by priority |
+| `POST` | `/subdriver/api/admin/instances` | Body: `name`, `baseUrl`, optional `priority`, `enabled` |
+| `PATCH` | `/subdriver/api/admin/instances/{id}` | Partial update. A new URL resets health |
+| `DELETE` | `/subdriver/api/admin/instances/{id}` | Delete one |
+| `POST` | `/subdriver/api/admin/instances/{id}/check` | Call `GET {baseUrl}/healthcheck` |
+| `POST` | `/subdriver/api/admin/instances/check` | Check all instances at once |
+
+Base URLs must use `http` or `https`, have a host, and may include a port and path. A URL without a scheme gets `https://`. Trailing slashes are removed.
+
+## Piped passthrough
+
+Sign in as a profile to get a profile token, then use it on Piped routes:
+
+```bash
+TOKEN=$(curl -s http://localhost:8080/subdriver/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"your-password","profileId":1,"pin":"1234"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+
+curl -s "http://localhost:8080/search?q=test&filter=all" -H "Authorization: Bearer $TOKEN"
+```
+
+Any profile token can call the Piped routes. The Subdriver token is never forwarded. If the profile has a Piped token, Subdriver sends it to the upstream instance as `Authorization: Bearer ...`. Local-only profiles send no `Authorization` header.
+
+### Failover
+
+Enabled instances are tried by ascending `priority`, then ascending `id`. Subdriver tries the next instance on a `5xx` response, a `429` response, a connect error, or a timeout. Other responses pass through from the first instance that answers.
+
+- No enabled instance: `503` with `NO_UPSTREAM`.
+- Every instance fails: `502` with `UPSTREAM_UNAVAILABLE`.
+
+### Filtered routes
+
+- **Direct stream**, `/streams/{videoId}`: a blocked video returns `403` before stream data is sent.
+
+  ```json
+  {
+    "error": "AGE_RESTRICTED",
+    "message": "This video is not allowed for profile 'Kid'.",
+    "videoId": "abc123",
+    "profileId": 2,
+    "ageTier": "EVERYONE",
+    "rule": "RESTRICTED",
+    "reason": "Video is age-restricted and tier EVERYONE blocks it."
+  }
+  ```
+
+  `rule` is `BLOCKED_CHANNEL`, `BLOCKED_KEYWORD`, `RESTRICTED`, `MATURE_CATEGORY`, `SHORTS`, or `LIVESTREAM`. Related videos in an allowed stream response are filtered too.
+
+- **Collections**: `/search`, `/feed`, `/feed/*`, `/channel/*`, `/c/*`, `/user/*`, `/trending`, `/playlists/*`, `/playlist/*`, `/nextpage/*`, `/subscriptions`, `/subscriptions/*`. Subdriver filters arrays under `items`, `relatedStreams`, `videos`, `streams`, `results`, and `feed`, including the root array.
+- **Other routes**, such as `/comments/{id}` and `/suggestions`, pass through unchanged.
+- If nothing is removed, the original response bytes are sent back.
+- If an intercepted response is not valid JSON, Subdriver returns `502 UPSTREAM_INVALID_JSON`. It does not pass unchecked content.
+- If items are removed, the response has `X-Subdriver-Filtered: <count>`.
+
+GET routes are listed by Piped namespace. POST, PUT, PATCH, and DELETE use one wildcard handler.
+
+### Age tiers
+
+| Tier | Restricted | Mature category | Shorts | Livestreams |
+| --- | --- | --- | --- | --- |
+| `EVERYONE` | Blocked | Blocked | Blocked | Blocked |
+| `TEEN_13` | Blocked | Blocked | Allowed | Allowed |
+| `MATURE_16` | Blocked | Allowed | Allowed | Allowed |
+| `UNRESTRICTED_18` | Allowed | Allowed | Allowed | Allowed |
+
+- Restricted checks `restricted`, `ageRestricted`, or `isRestricted`.
+- A mature category contains `adult`, `mature`, `nsfw`, `explicit`, `18+`, `restricted`, `porn`, or `xxx`.
+- A livestream has a true `isLive`, `livestream`, or `live` field, a type of `livestream` or `live`, or a negative duration.
+- For `EVERYONE`, Shorts means `isShort`, a Shorts type or URL, or a duration of 1–60 seconds.
+- Keywords match as case-insensitive substrings in the title, description, tags, category, or channel text. Spaces are collapsed first.
+- Channel entries may be an ID (`UC...`), a channel URL, an `@handle`, or an uploader name. URLs are reduced to the handle or ID, so a block on `youtube.com/channel/UCbad` also matches `/channel/UCbad` in responses.
+- Blocklists apply to every tier. Feed cleanup toggles only remove items from collections. They never block a direct stream.
+
+## Tests
+
+```bash
+./gradlew test
+```
+
+- `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
+- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks, PIN login, failover, filtering, direct `403` responses, progress, watched filtering, upstream tokens, profile edits, logout, and token revocation.
+
+## Limits and security
+
+- The first account can be created by anyone until one exists. Create it before the server is reachable from an untrusted network.
+- Subdriver serves plain HTTP. Put it behind TLS or keep it on a trusted network.
+- There is no login or PIN rate limiting.
+- Piped tokens are stored in plaintext in SQLite because they must be sent upstream. Protect the database file.
+- Account passwords and PINs use PBKDF2 hashes. Bearer tokens use SHA-256 hashes.
+- All SQL uses prepared statements. The admin page inserts data as text, not HTML.
+- Deleting a profile also deletes its rules, progress, upstream token, and auth tokens.
