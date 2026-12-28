@@ -2,6 +2,7 @@ package com.subdriver.web;
 
 import com.subdriver.config.AppConfig;
 import com.subdriver.repository.ProgressRepository;
+import com.subdriver.riff.RiffService;
 import com.subdriver.security.AuthPrincipal;
 import com.subdriver.security.AuthService;
 import com.subdriver.service.PipedPassthroughProxy;
@@ -82,6 +83,13 @@ public final class Router {
         config.routes.delete("/subdriver/api/admin/instances/{id}", adminController::deleteInstance);
         config.routes.post("/subdriver/api/admin/instances/{id}/check", adminController::checkInstance);
 
+        // Riff music API (YouTube Music, SoundCloud, Bandcamp).
+        RiffController riffController = new RiffController(deps.riff(), auth);
+        config.routes.get("/riff/v1/sources", riffController::sources);
+        config.routes.get("/riff/v1/search", riffController::search);
+        config.routes.get("/riff/v1/tracks/{source}/{id}", riffController::track);
+        config.routes.get("/riff/v1/stream/{source}/{id}", riffController::stream);
+
         // Piped-compatible passthrough. Register these last so management routes win.
         PipedPassthroughProxy proxy = deps.proxy();
         Handler passthrough = ctx -> {
@@ -150,7 +158,8 @@ public final class Router {
             ProfileService profiles,
             ProgressRepository progress,
             UpstreamService upstream,
-            PipedPassthroughProxy proxy
+            PipedPassthroughProxy proxy,
+            RiffService riff
     ) {
     }
 }

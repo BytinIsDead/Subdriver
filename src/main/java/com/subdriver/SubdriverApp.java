@@ -7,6 +7,10 @@ import com.subdriver.repository.ProfileRepository;
 import com.subdriver.repository.ProgressRepository;
 import com.subdriver.repository.TokenRepository;
 import com.subdriver.repository.UpstreamInstanceRepository;
+import com.subdriver.riff.BandcampClient;
+import com.subdriver.riff.PipedMusicClient;
+import com.subdriver.riff.RiffService;
+import com.subdriver.riff.SoundCloudClient;
 import com.subdriver.security.AuthService;
 import com.subdriver.security.PasswordHasher;
 import com.subdriver.service.AgeRatingFilter;
@@ -63,8 +67,21 @@ public final class SubdriverApp implements AutoCloseable {
                     progress,
                     config.upstreamRequestTimeout()
             );
+            String riffUserAgent = "Subdriver/" + AppConfig.VERSION + " (+https://github.com/BytinIsDead/Subdriver)";
+            AgeRatingFilter ageFilter = new AgeRatingFilter();
+            RiffService riff = new RiffService(
+                    httpClient,
+                    config.upstreamRequestTimeout(),
+                    riffUserAgent,
+                    new PipedMusicClient(httpClient, instances, config.upstreamRequestTimeout(), riffUserAgent),
+                    new SoundCloudClient(httpClient, config.upstreamRequestTimeout(), riffUserAgent,
+                            config.soundCloudClientId(), config.soundCloudClientSecret()),
+                    new BandcampClient(httpClient, config.upstreamRequestTimeout(), riffUserAgent),
+                    profileService,
+                    ageFilter
+            );
             Router.Dependencies dependencies = new Router.Dependencies(
-                    config, auth, profileService, progress, upstreamService, proxy
+                    config, auth, profileService, progress, upstreamService, proxy, riff
             );
 
             this.app = Javalin.create(javalinConfig -> {

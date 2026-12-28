@@ -58,11 +58,88 @@ class SubdriverIntegrationTest {
             AppConfig config = new AppConfig(
                     "127.0.0.1", 0, tempDir.resolve("subdriver.db").toString(),
                     List.of(primary.baseUrl(), backup.baseUrl()),
-                    1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024
+                    1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
+                    "", ""
             );
             try (SubdriverApp app = SubdriverApp.start(config)) {
                 base = "http://127.0.0.1:" + app.port();
                 runFlow(primary, backup);
+            }
+        }
+    }
+
+    @Test
+    void riffYoutubeMusicSearchTrackAndStream(@TempDir Path tempDir) throws Exception {
+        try (FakePiped primary = new FakePiped(false)) {
+            AppConfig config = new AppConfig(
+                    "127.0.0.1", 0, tempDir.resolve("riff.db").toString(),
+                    List.of(primary.baseUrl()),
+                    1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
+                    "", ""
+            );
+            try (SubdriverApp app = SubdriverApp.start(config)) {
+                base = "http://127.0.0.1:" + app.port();
+                assertEquals(201, call("POST", "/subdriver/api/auth/register",
+                        node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"), null).status());
+                String admin = json(call("POST", "/subdriver/api/auth/login",
+                        node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"), null)).get("token").asText();
+                Response created = call("POST", "/subdriver/api/profiles",
+                        node("{\"name\":\"Music Kid\",\"ageTier\":\"EVERYONE\"}"), admin);
+                assertEquals(201, created.status(), created.body());
+                long profileId = json(created).get("id").asLong();
+                Response login = call("POST", "/subdriver/api/auth/login",
+                        node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\",\"profileId\":" + profileId + "}"), null);
+                assertEquals(200, login.status(), login.body());
+                String token = json(login).get("token").asText();
+
+                Response noAuth = call("GET", "/riff/v1/search?q=song", null, null);
+                assertEquals(401, noAuth.status(), noAuth.body());
+                assertEquals("UNAUTHORIZED", json(noAuth).get("error").asText());
+                Response accountToken = call("GET", "/riff/v1/search?q=song", null, admin);
+                assertEquals(401, accountToken.status(), accountToken.body());
+                assertEquals("PROFILE_TOKEN_REQUIRED", json(accountToken).get("error").asText());
+
+                Response sources = call("GET", "/riff/v1/sources", null, token);
+                assertEquals(200, sources.status(), sources.body());
+                JsonNode sourceList = json(sources).get("sources");
+                assertEquals("youtube_music", sourceList.get(0).get("name").asText());
+                assertTrue(sourceList.get(0).get("available").asBoolean());
+                assertEquals("soundcloud", sourceList.get(1).get("name").asText());
+                assertFalse(sourceList.get(1).get("available").asBoolean());
+                assertEquals("bandcamp", sourceList.get(2).get("name").asText());
+                assertTrue(sourceList.get(2).get("available").asBoolean());
+
+                Response search = call("GET", "/riff/v1/search?q=song&source=youtube_music", null, token);
+                assertEquals(200, search.status(), search.body());
+                JsonNode searchBody = json(search);
+                assertEquals(1, searchBody.get("filtered").asInt());
+                assertEquals(1, searchBody.get("items").size());
+                JsonNode first = searchBody.get("items").get(0);
+                assertEquals("youtube_music", first.get("source").asText());
+                assertEquals("Allowed tune", first.get("title").asText());
+                assertEquals("Good Artist", first.get("artist").asText());
+                assertEquals(200, first.get("durationSeconds").asInt());
+                assertEquals("/riff/v1/stream/youtube_music/song111", first.get("streamUrl").asText());
+
+                Response mixed = call("GET", "/riff/v1/search?q=song&source=youtube_music,soundcloud", null, token);
+                assertEquals(200, mixed.status(), mixed.body());
+                assertTrue(json(mixed).get("errors").get("soundcloud").asText().contains("RIFF_SOURCE_NOT_CONFIGURED"));
+                assertEquals(1, json(mixed).get("items").size());
+
+                Response track = call("GET", "/riff/v1/tracks/youtube_music/song111", null, token);
+                assertEquals(200, track.status(), track.body());
+                assertEquals("Allowed tune", json(track).get("title").asText());
+                assertEquals("https://music.youtube.com/watch?v=song111", json(track).get("sourceUrl").asText());
+
+                Response blocked = call("GET", "/riff/v1/tracks/youtube_music/short111", null, token);
+                assertEquals(403, blocked.status(), blocked.body());
+                assertEquals("AGE_RESTRICTED", json(blocked).get("error").asText());
+                assertEquals("SHORTS", json(blocked).get("rule").asText());
+                assertEquals("youtube_music", json(blocked).get("source").asText());
+
+                Response stream = call("GET", "/riff/v1/stream/youtube_music/song111", null, token);
+                assertEquals(302, stream.status(), stream.body());
+                assertEquals("https://audio.example/stream.mp3", stream.headers().firstValue("Location").orElse(""));
             }
         }
     }
@@ -649,7 +726,9 @@ class SubdriverIntegrationTest {
             switch (path) {
                 case "/healthcheck" -> respond(exchange, 200, "OK", "text/plain");
                 case "/suggestions" -> respond(exchange, 200, RAW_SUGGESTIONS_JSON, "application/json");
-                case "/search" -> respond(exchange, 200, SEARCH_JSON, "application/json");
+                case "/search" -> respond(exchange, 200,
+                        query != null && query.contains("filter=music_songs") ? MUSIC_SEARCH_JSON : SEARCH_JSON,
+                        "application/json");
                 case "/feed" -> respond(exchange, 200, FEED_JSON, "application/json");
                 case "/channel/UCgood" -> respond(exchange, 200, CHANNEL_JSON, "application/json");
                 case "/playlists/PL1" -> respond(exchange, 200, PLAYLIST_JSON, "application/json");
@@ -659,6 +738,12 @@ class SubdriverIntegrationTest {
                 case "/sponsors/okvid" -> respond(exchange, 200, SPONSORS_JSON, "application/json");
                 case "/clips/clip123" -> respond(exchange, 200, "{\"videoId\":\"okvid\"}", "application/json");
                 case "/streams/okvid" -> respond(exchange, 200, OK_STREAM_JSON, "application/json");
+                case "/streams/song111" -> respond(exchange, 200,
+                        "{\"title\":\"Allowed tune\",\"uploader\":\"Good Artist\",\"duration\":200,\"audioStreams\":[{\"url\":\"https://audio.example/stream.mp3\",\"bitrate\":160}]}",
+                        "application/json");
+                case "/streams/short111" -> respond(exchange, 200,
+                        "{\"title\":\"Short tune\",\"uploader\":\"Good Artist\",\"duration\":30,\"audioStreams\":[{\"url\":\"https://audio.example/short.mp3\",\"bitrate\":128}]}",
+                        "application/json");
                 case "/streams/plainvid" -> respond(exchange, 200, PLAIN_STREAM_JSON, "application/json");
                 case "/streams/blockedvid" -> respond(exchange, 200,
                         "{\"title\":\"Age gated movie\",\"uploader\":\"Fine Channel\",\"uploaderUrl\":\"/channel/UCfine\",\"duration\":300,\"restricted\":true}",
@@ -702,6 +787,13 @@ class SubdriverIntegrationTest {
                   {"type":"channel","url":"/channel/UCbad","name":"Bad Channel","description":"A channel"},
                   {"type":"playlist","url":"/playlist?list=PL1","name":"A playlist","uploaderName":"Good Channel","uploaderUrl":"/channel/UCgood"},
                   {"type":"stream","url":"/watch?v=regular2","title":"Regular video 2","uploaderName":"Good Channel","uploaderUrl":"/channel/UCgood","duration":300}
+                ]}
+                """;
+
+        private static final String MUSIC_SEARCH_JSON = """
+                {"items":[
+                  {"type":"stream","url":"/watch?v=song111","title":"Allowed tune","uploaderName":"Good Artist","duration":200},
+                  {"type":"stream","url":"/watch?v=short111","title":"Short tune","uploaderName":"Good Artist","duration":30}
                 ]}
                 """;
 

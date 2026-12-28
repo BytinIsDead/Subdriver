@@ -17,7 +17,9 @@ public record AppConfig(
         Duration upstreamConnectTimeout,
         Duration upstreamRequestTimeout,
         Duration healthCheckTimeout,
-        int maxRequestSizeBytes
+        int maxRequestSizeBytes,
+        String soundCloudClientId,
+        String soundCloudClientSecret
 ) {
     public static final String NAME = "Subdriver";
     public static final String VERSION = "0.1.0";
@@ -40,6 +42,8 @@ public record AppConfig(
         int requestTimeout = intEnv("SUBDRIVER_UPSTREAM_REQUEST_TIMEOUT_SECONDS", 20, 1, 600);
         int healthTimeout = intEnv("SUBDRIVER_HEALTH_CHECK_TIMEOUT_SECONDS", 5, 1, 120);
         int maxRequestSize = intEnv("SUBDRIVER_MAX_REQUEST_BYTES", 2 * 1024 * 1024, 1024, 128 * 1024 * 1024);
+        String soundCloudClientId = env("RIFF_SOUNDCLOUD_CLIENT_ID", "");
+        String soundCloudClientSecret = env("RIFF_SOUNDCLOUD_CLIENT_SECRET", "");
 
         return new AppConfig(
                 host,
@@ -50,7 +54,9 @@ public record AppConfig(
                 Duration.ofSeconds(connectTimeout),
                 Duration.ofSeconds(requestTimeout),
                 Duration.ofSeconds(healthTimeout),
-                maxRequestSize
+                maxRequestSize,
+                soundCloudClientId,
+                soundCloudClientSecret
         );
     }
 

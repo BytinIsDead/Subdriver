@@ -1,6 +1,6 @@
 # Subdriver
 
-Subdriver sits between an upstream Piped API and Backflow. It forwards Piped routes, filters responses per household profile, stores playback progress, and serves a small admin page at `/admin`.
+Subdriver sits between an upstream Piped API and Backflow. It forwards Piped routes, filters responses per household profile, stores playback progress, serves a small admin page at `/admin`, and exposes a music API called Riff for YouTube Music, SoundCloud, and Bandcamp.
 
 It does not scrape YouTube and does not include Piped or NewPipe code. It reaches Piped only through HTTP.
 
@@ -33,6 +33,8 @@ The build runs the tests and writes `build/libs/subdriver-0.1.0-all.jar`. That f
 | `SUBDRIVER_UPSTREAM_REQUEST_TIMEOUT_SECONDS` | `20` | Timeout for one upstream attempt |
 | `SUBDRIVER_HEALTH_CHECK_TIMEOUT_SECONDS` | `5` | Timeout for `/healthcheck` |
 | `SUBDRIVER_MAX_REQUEST_BYTES` | `2097152` | Largest request body |
+| `RIFF_SOUNDCLOUD_CLIENT_ID` | empty | SoundCloud app client ID for Riff |
+| `RIFF_SOUNDCLOUD_CLIENT_SECRET` | empty | SoundCloud app client secret for Riff |
 
 Instances live in SQLite. Edit them in the admin page after the first run. `SUBDRIVER_UPSTREAM_URLS` only seeds an empty table.
 
@@ -53,6 +55,7 @@ src/main/java/com/subdriver
     VideoMetadata           readers for Piped JSON fields
     ProfileService          profile checks and policy assembly
     UpstreamService         instance checks and URL cleanup
+  riff/                     Riff music API: service, Piped/SoundCloud/Bandcamp clients
   web/                      routes, controllers, request helpers
 src/main/resources
   schema.sql                SQLite tables
@@ -149,6 +152,49 @@ These routes need an account token for an `ADMIN` account.
 
 Base URLs must use `http` or `https`, have a host, and may include a port and path. A URL without a scheme gets `https://`. Trailing slashes are removed. Use the Piped API host (often `pipedapi.*`), not the web frontend. A frontend can answer `/healthcheck` with an HTML page and status 200; Subdriver marks an instance UP only when `/healthcheck` returns the plain-text reply `OK`.
 
+## Riff music API
+
+Riff is a small track API under `/riff/v1`. It uses the same profile tokens as Piped routes. Search results pass through the profile age-tier and blocklist checks. Only tracks are supported (no album or playlist browsing).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/riff/v1/sources` | Lists sources and whether each is available |
+| `GET` | `/riff/v1/search?q=&source=&limit=` | Track search. `source` is optional; use `youtube_music`, `soundcloud`, `bandcamp`, or a comma list. `limit` is 1–25 per source (default 10) |
+| `GET` | `/riff/v1/tracks/{source}/{id}` | One track with metadata and a `streamUrl` |
+| `GET` | `/riff/v1/stream/{source}/{id}` | Sends the client to the audio. Piped and Bandcamp return `302`; SoundCloud is fetched through Subdriver |
+
+Search response:
+
+```json
+{
+  "query": "blue monday",
+  "items": [
+    {
+      "source": "youtube_music",
+      "id": "abc123",
+      "type": "track",
+      "title": "Blue Monday",
+      "artist": "New Order",
+      "album": null,
+      "artworkUrl": "https://...",
+      "durationSeconds": 270,
+      "sourceUrl": "https://music.youtube.com/watch?v=abc123",
+      "streamUrl": "/riff/v1/stream/youtube_music/abc123"
+    }
+  ],
+  "filtered": 0,
+  "errors": {"soundcloud": "RIFF_SOURCE_NOT_CONFIGURED: ..."}
+}
+```
+
+`errors` appears only when an optional source failed. An explicit single-source request returns that error instead. A blocked direct track or stream returns `403 AGE_RESTRICTED` with `source`, `id`, `profileId`, `ageTier`, `rule`, and `reason`. Unknown source names return `400 RIFF_INVALID_SOURCE`.
+
+Sources:
+
+- **YouTube Music** (`youtube_music`): uses the enabled Piped instances with `/search?filter=music_songs` and reads audio from `/streams/{id}`. If every instance fails that music filter, Riff retries with the normal `videos` filter.
+- **SoundCloud** (`soundcloud`): uses the official API at `api.soundcloud.com` with OAuth client credentials and the token endpoint at `secure.soundcloud.com`. Set `RIFF_SOUNDCLOUD_CLIENT_ID` and `RIFF_SOUNDCLOUD_CLIENT_SECRET`. Without them the source is listed as unavailable. The app token stays in memory and is never sent to clients.
+- **Bandcamp** (`bandcamp`): uses Bandcamp's unauthenticated public autocomplete endpoint for search and reads the `data-tralbum` block on public track pages for metadata and a signed `mp3-128` stream link. There is no official Bandcamp catalog API. Page markup can change, and automated access may need Bandcamp's permission under its acceptable use policy.
+
 ## Piped passthrough
 
 Sign in as a profile to get a profile token, then use it on Piped routes:
@@ -227,7 +273,8 @@ Limits of stock Piped data:
 ```
 
 - `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
-- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, and token revocation.
+- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, token revocation, and the Riff YouTube Music flow.
+- `RiffProviderTest` covers Bandcamp search/page parsing and SoundCloud token reuse and track mapping against a local fake API server. SoundCloud streaming needs real credentials; it is not covered by live tests.
 
 ## Limits and security
 
@@ -238,6 +285,8 @@ Limits of stock Piped data:
 - Account passwords and PINs use PBKDF2 hashes. Bearer tokens use SHA-256 hashes.
 - All SQL uses prepared statements. The admin page inserts data as text, not HTML.
 - Deleting a profile also deletes its rules, progress, upstream token, and auth tokens.
+- Riff SoundCloud streaming prefers `preview_mp3_128_url` (progressive MP3) and falls back to SoundCloud HLS URLs. HLS playback depends on the client. SoundCloud API access needs an app registered with SoundCloud (Artist Pro subscription required as of 2026).
+- Riff Bandcamp support is unofficial and reads public pages; it can break when Bandcamp changes markup.
 
 ## Piped API references
 
