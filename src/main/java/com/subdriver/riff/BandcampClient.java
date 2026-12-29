@@ -106,7 +106,8 @@ public final class BandcampClient {
                     VideoMetadata.text(result, "img"),
                     null,
                     uri.toString(),
-                    RiffItem.streamPath(RiffItem.BANDCAMP, id)
+                    RiffItem.streamPath(RiffItem.BANDCAMP, id),
+                    false
             ));
         }
         return items;
@@ -116,7 +117,7 @@ public final class BandcampClient {
         Page page = fetchPage(id);
         return new RiffItem(
                 RiffItem.BANDCAMP, id, "track", page.title(), page.artist(), null, null,
-                page.durationSeconds(), page.pageUrl(), RiffItem.streamPath(RiffItem.BANDCAMP, id)
+                page.durationSeconds(), page.pageUrl(), RiffItem.streamPath(RiffItem.BANDCAMP, id), false
         );
     }
 

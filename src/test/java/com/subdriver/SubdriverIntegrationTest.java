@@ -11,6 +11,7 @@ import com.subdriver.model.UpstreamInstance;
 import com.subdriver.repository.UpstreamInstanceRepository;
 import com.subdriver.service.UpstreamService;
 import com.subdriver.util.Json;
+import com.subdriver.youtube.YouTubeClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -61,7 +62,7 @@ class SubdriverIntegrationTest {
                     1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
                     "", "", false
             );
-            try (SubdriverApp app = SubdriverApp.start(config)) {
+            try (SubdriverApp app = SubdriverApp.start(config, unavailableYouTube())) {
                 base = "http://127.0.0.1:" + app.port();
                 runFlow(primary, backup);
             }
@@ -77,7 +78,7 @@ class SubdriverIntegrationTest {
                     1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
                     "", "", false
             );
-            try (SubdriverApp app = SubdriverApp.start(config)) {
+            try (SubdriverApp app = SubdriverApp.start(config, unavailableYouTube())) {
                 base = "http://127.0.0.1:" + app.port();
                 assertEquals(201, call("POST", "/subdriver/api/auth/register",
                         node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"), null).status());
@@ -142,6 +143,114 @@ class SubdriverIntegrationTest {
                 assertEquals("https://audio.example/stream.mp3", stream.headers().firstValue("Location").orElse(""));
             }
         }
+    }
+
+    @Test
+    void customYoutubeServesVideoAndRiffWithoutPiped(@TempDir Path tempDir) throws Exception {
+        HttpServer fakeYouTube = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        fakeYouTube.createContext("/player", exchange -> {
+            JsonNode request = node(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            String videoId = request.path("videoId").asText();
+            String reply = switch (videoId) {
+                case "abc123" -> """
+                        {
+                          "playabilityStatus": {"status": "OK"},
+                          "videoDetails": {
+                            "videoId": "abc123", "title": "Custom video", "lengthSeconds": "200",
+                            "channelId": "UCcustom", "shortDescription": "Custom description",
+                            "viewCount": "500", "author": "Custom Channel", "isLiveContent": false,
+                            "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/abc123/hqdefault.jpg"}]}
+                          },
+                          "streamingData": {"adaptiveFormats": [
+                            {"itag": 140, "url": "https://audio.example/custom.m4a",
+                             "mimeType": "audio/mp4; codecs=\\"mp4a.40.2\\"", "bitrate": 128000}
+                          ]}
+                        }
+                        """;
+                case "agevid" -> "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}";
+                default -> "{\"playabilityStatus\":{\"status\":\"ERROR\",\"reason\":\"Video unavailable\"}}";
+            };
+            byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        fakeYouTube.createContext("/next", exchange -> {
+            byte[] bytes = "{}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        fakeYouTube.start();
+        try {
+            String youtubeBase = "http://127.0.0.1:" + fakeYouTube.getAddress().getPort();
+            YouTubeClient youtube = new YouTubeClient(client, Duration.ofSeconds(3),
+                    youtubeBase + "/player", youtubeBase + "/next");
+            AppConfig config = new AppConfig(
+                    "127.0.0.1", 0, tempDir.resolve("custom-youtube.db").toString(),
+                    List.of(),
+                    1, Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), 2 * 1024 * 1024,
+                    "", "", false
+            );
+            try (SubdriverApp app = SubdriverApp.start(config, youtube)) {
+                base = "http://127.0.0.1:" + app.port();
+                assertEquals(201, call("POST", "/subdriver/api/auth/register",
+                        node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"), null).status());
+                String admin = json(call("POST", "/subdriver/api/auth/login",
+                        node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"), null)).get("token").asText();
+                Response created = call("POST", "/subdriver/api/profiles",
+                        node("{\"name\":\"Kid\",\"ageTier\":\"EVERYONE\"}"), admin);
+                assertEquals(201, created.status(), created.body());
+                long profileId = json(created).get("id").asLong();
+                Response login = call("POST", "/subdriver/api/auth/login",
+                        node("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\",\"profileId\":" + profileId + "}"), null);
+                assertEquals(200, login.status(), login.body());
+                String token = json(login).get("token").asText();
+
+                Response video = call("GET", "/streams/abc123", null, token);
+                assertEquals(200, video.status(), video.body());
+                JsonNode videoJson = json(video);
+                assertEquals("Custom video", videoJson.get("title").asText());
+                assertEquals("Custom Channel", videoJson.get("uploader").asText());
+                assertEquals("https://audio.example/custom.m4a",
+                        videoJson.get("audioStreams").get(0).get("url").asText());
+                assertTrue(videoJson.get("relatedStreams").isArray());
+                assertTrue(video.headers().firstValue("Content-Type").orElse("").contains("application/json"));
+
+                Response ageBlocked = call("GET", "/streams/agevid", null, token);
+                assertEquals(403, ageBlocked.status(), ageBlocked.body());
+                assertEquals("RESTRICTED", json(ageBlocked).get("rule").asText());
+
+                Response missing = call("GET", "/streams/missingvid", null, token);
+                assertEquals(404, missing.status(), missing.body());
+                assertEquals("VIDEO_NOT_FOUND", json(missing).get("error").asText());
+
+                Response track = call("GET", "/riff/v1/tracks/youtube_music/abc123", null, token);
+                assertEquals(200, track.status(), track.body());
+                assertEquals("Custom video", json(track).get("title").asText());
+                assertEquals("Custom Channel", json(track).get("artist").asText());
+                assertEquals(200, json(track).get("durationSeconds").asInt());
+
+                Response stream = call("GET", "/riff/v1/stream/youtube_music/abc123", null, token);
+                assertEquals(302, stream.status(), stream.body());
+                assertEquals("https://audio.example/custom.m4a", stream.headers().firstValue("Location").orElse(""));
+
+                Response blockedTrack = call("GET", "/riff/v1/tracks/youtube_music/agevid", null, token);
+                assertEquals(403, blockedTrack.status(), blockedTrack.body());
+                assertEquals("RESTRICTED", json(blockedTrack).get("rule").asText());
+            }
+        } finally {
+            fakeYouTube.stop(0);
+        }
+    }
+
+    private static YouTubeClient unavailableYouTube() {
+        return new YouTubeClient(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build(),
+                Duration.ofSeconds(1), "http://127.0.0.1:1/player", "http://127.0.0.1:1/next");
     }
 
     @Test

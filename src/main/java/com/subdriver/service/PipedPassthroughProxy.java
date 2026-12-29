@@ -9,6 +9,7 @@ import com.subdriver.repository.ProgressRepository;
 import com.subdriver.repository.UpstreamInstanceRepository;
 import com.subdriver.util.Json;
 import com.subdriver.web.ApiException;
+import com.subdriver.youtube.YouTubeClient;
 import io.javalin.http.Context;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,10 +35,11 @@ import java.util.regex.Pattern;
 /**
  * Transparent Piped API passthrough with failover, age enforcement, and QoL filtering.
  *
- * <p>The proxy never talks to YouTube. It forwards HTTP requests to enabled upstream Piped
- * instances in priority order. A 5xx, 429, or connection failure moves to the next instance.
- * Successful JSON responses that need filtering are parsed, changed, and sent back. Other
- * responses are streamed through untouched.</p>
+ * <p>Most routes are forwarded to enabled upstream Piped instances in priority order. A 5xx,
+ * 429, or connection failure moves to the next instance. {@code GET /streams/{id}} is the
+ * exception: video and stream data come from the custom YouTube client first, and Piped is the
+ * backup when that client fails. Successful JSON responses that need filtering are parsed,
+ * changed, and sent back. Other responses are streamed through untouched.</p>
  */
 public final class PipedPassthroughProxy {
     private static final Logger log = LoggerFactory.getLogger(PipedPassthroughProxy.class);
@@ -56,6 +58,7 @@ public final class PipedPassthroughProxy {
     private final QolFilter qolFilter;
     private final ProgressRepository progressRepository;
     private final Duration requestTimeout;
+    private final YouTubeClient youtube;
 
     public PipedPassthroughProxy(HttpClient httpClient,
                                  UpstreamInstanceRepository upstreamInstances,
@@ -63,7 +66,8 @@ public final class PipedPassthroughProxy {
                                  AgeRatingFilter ageRatingFilter,
                                  QolFilter qolFilter,
                                  ProgressRepository progressRepository,
-                                 Duration requestTimeout) {
+                                 Duration requestTimeout,
+                                 YouTubeClient youtube) {
         this.httpClient = httpClient;
         this.upstreamInstances = upstreamInstances;
         this.profileService = profileService;
@@ -71,6 +75,7 @@ public final class PipedPassthroughProxy {
         this.qolFilter = qolFilter;
         this.progressRepository = progressRepository;
         this.requestTimeout = requestTimeout;
+        this.youtube = youtube;
     }
 
     /**
@@ -93,9 +98,20 @@ public final class PipedPassthroughProxy {
                 && (needsAgeInspection || hasQolWork(proxyProfile.qol()));
         boolean intercept = interceptDirect || interceptCollection;
 
+        String customFailure = null;
+        if ("GET".equalsIgnoreCase(method) && directVideoId != null) {
+            customFailure = tryCustomVideo(ctx, directVideoId, proxyProfile, interceptDirect);
+            if (customFailure == null) {
+                return;
+            }
+        }
+
         byte[] requestBody = readRequestBody(ctx, method);
         List<UpstreamInstance> targets = upstreamInstances.findEnabled();
         if (targets.isEmpty()) {
+            if (customFailure != null) {
+                throw new ApiException(502, "UPSTREAM_UNAVAILABLE", customFailure);
+            }
             throw new ApiException(503, "NO_UPSTREAM",
                     "No upstream Piped instance is enabled. Add one in the admin dashboard.");
         }
@@ -130,6 +146,39 @@ public final class PipedPassthroughProxy {
 
         log.warn("All upstream attempts failed for {} {}: {}", method, path, String.join("; ", failures));
         throw new ApiException(502, "UPSTREAM_UNAVAILABLE", "No upstream Piped instance returned a usable response.");
+    }
+
+    /**
+     * Serves {@code GET /streams/{id}} from the custom YouTube client. Returns null when it was
+     * served, or a failure message so the request can try Piped (or report the reason).
+     */
+    private String tryCustomVideo(Context ctx, String videoId, ProfileService.ProxyProfile proxyProfile,
+                                  boolean interceptDirect) {
+        ObjectNode root;
+        try {
+            root = youtube.fetchVideo(videoId);
+        } catch (YouTubeClient.YouTubeException e) {
+            if (e.status() == 404) {
+                throw new ApiException(404, "VIDEO_NOT_FOUND", e.getMessage());
+            }
+            log.debug("Custom YouTube parser failed for /streams/{}: {}", videoId, e.getMessage());
+            return e.getMessage();
+        }
+        if (interceptDirect) {
+            AgeRatingFilter.Decision decision = ageRatingFilter.inspectVideo(root, proxyProfile.policy());
+            if (!decision.allowed()) {
+                writeAgeBlocked(ctx, videoId, proxyProfile, decision);
+                return null;
+            }
+            int removed = filterCollections(root, proxyProfile, watchedIds(proxyProfile));
+            if (removed > 0) {
+                ctx.header("X-Subdriver-Filtered", Integer.toString(removed));
+            }
+        }
+        ctx.status(200);
+        ctx.contentType("application/json");
+        ctx.result(Json.writeBytes(root));
+        return null;
     }
 
     private HttpResponse<InputStream> send(UpstreamInstance target, String method, String requestUri,

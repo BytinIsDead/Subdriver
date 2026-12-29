@@ -2,7 +2,7 @@
 
 Subdriver sits between an upstream Piped API and Backflow. It forwards Piped routes, filters responses per household profile, stores playback progress, serves a small admin page at `/admin`, and exposes a music API called Riff for YouTube Music, SoundCloud, and Bandcamp.
 
-It does not scrape YouTube and does not include Piped or NewPipe code. It reaches Piped only through HTTP.
+It does not scrape YouTube HTML by itself and does not include Piped or NewPipe code. It reaches Piped only through HTTP, and uses a small custom YouTube client for video and stream data (see [YouTube video parser](#youtube-video-parser)). That client opens the YouTube home page once per session to read cookies, visitor data, and the current client version.
 
 License: Apple Public Source License 2.0. See `LICENSE.md`.
 
@@ -78,6 +78,7 @@ src/main/java/com/subdriver
     ProfileService          profile checks and policy assembly
     UpstreamService         instance checks and URL cleanup
   riff/                     Riff music API: service, Piped/SoundCloud/Bandcamp clients
+  youtube/                  custom YouTube parser (player and next)
   web/                      routes, controllers, request helpers
 src/main/resources
   schema.sql                SQLite tables
@@ -213,9 +214,38 @@ Search response:
 
 Sources:
 
-- **YouTube Music** (`youtube_music`): uses the enabled Piped instances with `/search?filter=music_songs` and reads audio from `/streams/{id}`. If every instance fails that music filter, Riff retries with the normal `videos` filter.
+- **YouTube Music** (`youtube_music`): uses the enabled Piped instances for search with `/search?filter=music_songs` (retrying with the normal `videos` filter if every instance fails that filter). Single-track data and audio come from the custom YouTube client. If that client fails, Riff tries Piped `/streams/{id}`.
 - **SoundCloud** (`soundcloud`): uses the official API at `api.soundcloud.com` with OAuth client credentials and the token endpoint at `secure.soundcloud.com`. Set `RIFF_SOUNDCLOUD_CLIENT_ID` and `RIFF_SOUNDCLOUD_CLIENT_SECRET`. Without them the source is listed as unavailable. The app token stays in memory and is never sent to clients.
 - **Bandcamp** (`bandcamp`): uses Bandcamp's unauthenticated public autocomplete endpoint for search and reads the `data-tralbum` block on public track pages for metadata and a signed `mp3-128` stream link. There is no official Bandcamp catalog API. Page markup can change, and automated access may need Bandcamp's permission under its acceptable use policy.
+
+## YouTube video parser
+
+Subdriver has a small custom client in `youtube/` for video and stream data. It calls YouTube's InnerTube endpoints `POST https://www.youtube.com/youtubei/v1/player` and `.../next` with public app client settings (`ANDROID`, `ANDROID_VR`, `IOS`) and falls back to a `WEB` client, and maps the reply to Piped's JSON shapes. It needs no API key and reads no HTML pages. The client settings are constants in `YouTubeClient`; YouTube can change them without notice.
+
+To look like a normal client and reduce rate limits:
+
+- On first use it opens one home page session (`GET https://www.youtube.com/` with a Chrome user agent and browser headers). It keeps the cookies, `visitorData`, and the current `INNERTUBE_CLIENT_VERSION` from that reply for up to 6 hours.
+- It sends client headers (`User-Agent`, `X-Youtube-Client-Name`, `X-Youtube-Client-Version`, `X-Goog-Visitor-Id`) and puts `visitorData` in each request context. The `WEB` fallback also sends `Origin`, `Referer`, `Sec-Fetch-*`, `sec-ch-ua`, `Cookie`, and the browser content type headers.
+- It remembers the client that last answered and tries that one first. A client that gets HTTP 429 or 403, or a bot-check reply, is skipped for 60 seconds; the wait doubles on each repeat, up to 15 minutes.
+- It keeps at least 250 ms between YouTube requests.
+- It caches each video reply for 2 minutes (up to 200 videos) and gives each caller its own copy, so filters for one profile do not change the cache.
+
+These steps lower the chance of rate limits, but they cannot guarantee it. The `WEB` client often needs a PO token from YouTube's page scripts; here the app clients answer first, and a failed `WEB` try is just skipped. Subdriver does not solve CAPTCHAs or forge PO tokens.
+
+It is used for:
+
+- `GET /streams/{videoId}` (Piped passthrough): the custom client is tried first. If it fails, Subdriver tries the enabled Piped instances as before. When no Piped instance is enabled, the YouTube error is returned as `502 UPSTREAM_UNAVAILABLE`. A video that YouTube reports as missing returns `404 VIDEO_NOT_FOUND`.
+- Riff `GET /riff/v1/tracks/youtube_music/{id}` and `GET /riff/v1/stream/youtube_music/{id}`: custom client first, Piped as backup.
+
+Piped stays the source for search, feeds, channels, playlists, comments, suggestions, sponsors, and every other passthrough route. Riff YouTube Music search still needs at least one enabled Piped instance.
+
+What the custom parser returns:
+
+- Video details from `videoDetails`: `videoId`, `title`, `description`, `uploader`, `uploaderUrl`, `uploaderId`, `thumbnailUrl`, `duration`, `views`, `livestream`, `tags`, `restricted`.
+- `audioStreams` and `videoStreams` from `streamingData.adaptiveFormats` and `formats`: `itag`, `url`, `format`, `quality`, `mimeType`, `codec`, `bitrate`, `contentLength`, range fields, and `width`, `height`, `fps` for video. `videoOnly` is true for adaptive video formats. Formats that only have `signatureCipher` are skipped.
+- `hls` when YouTube sends `hlsManifestUrl`.
+- `relatedStreams` from the `ANDROID_VR` `next` reply's `compactVideoRenderer` items. That reply is small; the `ANDROID` and `IOS` next replies are much larger and use other renderer shapes. The list is empty when that call fails.
+- `restricted: true` with empty stream lists when YouTube asks for sign-in because of age. The profile age policy then decides: tiers that block `RESTRICTED` return `403`, and `UNRESTRICTED_18` gets the restricted object with no streams.
 
 ## Piped passthrough
 
@@ -234,10 +264,10 @@ Any profile token can call the Piped routes. The Subdriver token is never forwar
 
 ### Failover
 
-Enabled instances are tried by ascending `priority`, then ascending `id`. Subdriver tries the next instance on a `5xx` response, a `429` response, a connect error, or a timeout. Other responses pass through from the first instance that answers.
+Enabled instances are tried by ascending `priority`, then ascending `id`. Subdriver tries the next instance on a `5xx` response, a `429` response, a connect error, or a timeout. Other responses pass through from the first instance that answers. `GET /streams/{videoId}` first tries the custom YouTube parser and uses Piped only when that parser fails (see [YouTube video parser](#youtube-video-parser)).
 
-- No enabled instance: `503` with `NO_UPSTREAM`.
-- Every instance fails: `502` with `UPSTREAM_UNAVAILABLE`.
+- No enabled instance: `503` with `NO_UPSTREAM`. `GET /streams/{videoId}` does not need Piped: it uses the custom parser, and if that parser also fails it returns `502 UPSTREAM_UNAVAILABLE` with the YouTube reason.
+- Every instance fails: `502` with `UPSTREAM_UNAVAILABLE`. For `GET /streams/{videoId}`, Subdriver first tries the custom parser; the Piped failure is reported only when both fail.
 
 ### Filtered routes
 
@@ -282,11 +312,11 @@ GET routes follow the Piped Backend route table. POST, PUT, PATCH, and DELETE us
 - Channel entries may be an ID (`UC...`), a channel URL, an `@handle`, or an uploader name. URLs are reduced to the handle or ID, so a block on `youtube.com/channel/UCbad` also matches `/channel/UCbad` in responses.
 - Blocklists apply to every tier. Feed cleanup toggles only remove items from collections. They never block a direct stream.
 
-Limits of stock Piped data:
+Limits of Piped data:
 
-- Public Piped stream responses do not include a `restricted` field. The `RESTRICTED` rule runs only when an instance supplies `restricted`, `ageRestricted`, or `isRestricted`.
-- List items have no `category` or `livestream` field, and their type is always `stream`. The mature-category rule applies only to responses that include `category`, such as a full `/streams/{id}` response. In list items, a livestream is detected by a negative duration; `isShort` is supplied by Piped for Shorts.
-- On stock Piped, an age-restricted video can fail upstream (Piped error 152/18). After failover, Subdriver returns `502 UPSTREAM_UNAVAILABLE`; it cannot return `403` without an upstream flag.
+- Public Piped stream responses do not include a `restricted` field. Subdriver's custom YouTube parser fills `restricted` for `GET /streams/{id}` and Riff YouTube Music tracks, so the `RESTRICTED` rule works there. If that parser fails and a Piped instance answers instead, the `RESTRICTED` rule runs only when the instance supplies `restricted`, `ageRestricted`, or `isRestricted`.
+- List items from Piped have no `category` or `livestream` field, and their type is always `stream`. The mature-category rule applies only to responses that include `category`, such as a full `/streams/{id}` response or related items from the custom parser. In Piped list items, a livestream is detected by a negative duration; `isShort` is supplied by Piped for Shorts.
+- An age-restricted video from the custom parser comes back as `restricted: true` with no streams, so tiers that allow restricted content still cannot play it without a YouTube sign-in.
 
 ## Tests
 
@@ -295,7 +325,8 @@ Limits of stock Piped data:
 ```
 
 - `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
-- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, token revocation, and the Riff YouTube Music flow.
+- `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers and a local fake YouTube server. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, token revocation, the Riff YouTube Music flow, and the custom YouTube video and Riff flow with no Piped instances.
+- `YouTubeClientTest` covers the custom YouTube parser against a local fake server: client retry after a bot check, Piped-shaped video and stream mapping, related items, age-gated replies, missing videos, and the short reply cache.
 - `RiffProviderTest` covers Bandcamp search/page parsing and SoundCloud token reuse and track mapping against a local fake API server. SoundCloud streaming needs real credentials; it is not covered by live tests.
 - `MdnsAdvertiserTest` checks the DNS-SD service type, instance name, port, and TXT fields. Live multicast discovery is not covered by the unit suite.
 
@@ -310,6 +341,7 @@ Limits of stock Piped data:
 - Deleting a profile also deletes its rules, progress, upstream token, and auth tokens.
 - Riff SoundCloud streaming prefers `preview_mp3_128_url` (progressive MP3) and falls back to SoundCloud HLS URLs. HLS playback depends on the client. SoundCloud API access needs an app registered with SoundCloud (Artist Pro subscription required as of 2026).
 - Riff Bandcamp support is unofficial and reads public pages; it can break when Bandcamp changes markup.
+- The custom YouTube client uses public InnerTube clients that YouTube can change or block. Its browser-like session, request spacing, client cooldowns, and short reply cache reduce rate limits, but they cannot prevent them. A bot check or `429` reply moves to the next client; when all clients fail, the API returns `502 UPSTREAM_UNAVAILABLE` with the reason. Subdriver does not solve CAPTCHAs or forge PO tokens.
 
 ## Piped API references
 

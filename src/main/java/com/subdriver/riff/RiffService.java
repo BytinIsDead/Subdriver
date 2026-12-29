@@ -58,7 +58,7 @@ public final class RiffService {
     public List<Map<String, Object>> sources() {
         List<Map<String, Object>> list = new ArrayList<>();
         list.add(sourceInfo(RiffItem.YOUTUBE_MUSIC, piped.available(),
-                "Needs at least one enabled Piped instance."));
+                "Search needs at least one enabled Piped instance."));
         list.add(sourceInfo(RiffItem.SOUNDCLOUD, soundcloud.available(),
                 "Set RIFF_SOUNDCLOUD_CLIENT_ID and RIFF_SOUNDCLOUD_CLIENT_SECRET."));
         list.add(sourceInfo(RiffItem.BANDCAMP, true, "Uses Bandcamp public pages; no API key."));
@@ -184,6 +184,7 @@ public final class RiffService {
         if (item.durationSeconds() != null) {
             node.put("duration", item.durationSeconds());
         }
+        node.put("restricted", item.restricted());
         return node;
     }
 

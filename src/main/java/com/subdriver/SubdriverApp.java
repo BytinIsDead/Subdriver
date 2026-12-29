@@ -20,6 +20,7 @@ import com.subdriver.service.ProfileService;
 import com.subdriver.service.QolFilter;
 import com.subdriver.service.UpstreamService;
 import com.subdriver.web.Router;
+import com.subdriver.youtube.YouTubeClient;
 import io.javalin.Javalin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,7 +44,7 @@ public final class SubdriverApp implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private MdnsAdvertiser mdns;
 
-    private SubdriverApp(AppConfig config) {
+    private SubdriverApp(AppConfig config, YouTubeClient youtubeOverride) {
         this.database = Database.open(config.databasePath());
         this.httpExecutor = Executors.newVirtualThreadPerTaskExecutor();
         try {
@@ -65,22 +66,26 @@ public final class SubdriverApp implements AutoCloseable {
             UpstreamService upstreamService = new UpstreamService(instances, httpClient, config.healthCheckTimeout());
             upstreamService.seedFromConfig(config.upstreamUrls());
 
+            AgeRatingFilter ageFilter = new AgeRatingFilter();
+            YouTubeClient youtube = youtubeOverride != null
+                    ? youtubeOverride
+                    : new YouTubeClient(httpClient, config.upstreamRequestTimeout());
             PipedPassthroughProxy proxy = new PipedPassthroughProxy(
                     httpClient,
                     instances,
                     profileService,
-                    new AgeRatingFilter(),
+                    ageFilter,
                     new QolFilter(),
                     progress,
-                    config.upstreamRequestTimeout()
+                    config.upstreamRequestTimeout(),
+                    youtube
             );
             String riffUserAgent = "Subdriver/" + AppConfig.VERSION + " (+https://github.com/BytinIsDead/Subdriver)";
-            AgeRatingFilter ageFilter = new AgeRatingFilter();
             RiffService riff = new RiffService(
                     httpClient,
                     config.upstreamRequestTimeout(),
                     riffUserAgent,
-                    new PipedMusicClient(httpClient, instances, config.upstreamRequestTimeout(), riffUserAgent),
+                    new PipedMusicClient(httpClient, instances, config.upstreamRequestTimeout(), riffUserAgent, youtube),
                     new SoundCloudClient(httpClient, config.upstreamRequestTimeout(), riffUserAgent,
                             config.soundCloudClientId(), config.soundCloudClientSecret()),
                     new BandcampClient(httpClient, config.upstreamRequestTimeout(), riffUserAgent),
@@ -104,7 +109,12 @@ public final class SubdriverApp implements AutoCloseable {
     }
 
     public static SubdriverApp start(AppConfig config) {
-        SubdriverApp instance = new SubdriverApp(config);
+        return start(config, null);
+    }
+
+    /** Test seam: lets a test supply a YouTube client that points at a local fake server. */
+    static SubdriverApp start(AppConfig config, YouTubeClient youtubeOverride) {
+        SubdriverApp instance = new SubdriverApp(config, youtubeOverride);
         try {
             instance.app.start();
         } catch (RuntimeException e) {

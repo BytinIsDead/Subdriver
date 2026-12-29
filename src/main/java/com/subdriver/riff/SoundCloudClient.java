@@ -296,7 +296,8 @@ public final class SoundCloudClient {
                 VideoMetadata.text(track, "artwork_url"),
                 duration,
                 VideoMetadata.text(track, "permalink_url"),
-                RiffItem.streamPath(RiffItem.SOUNDCLOUD, id)
+                RiffItem.streamPath(RiffItem.SOUNDCLOUD, id),
+                false
         );
     }
 

@@ -11,7 +11,8 @@ public record RiffItem(
         String artworkUrl,
         Integer durationSeconds,
         String sourceUrl,
-        String streamUrl
+        String streamUrl,
+        boolean restricted
 ) {
     public static final String YOUTUBE_MUSIC = "youtube_music";
     public static final String SOUNDCLOUD = "soundcloud";
