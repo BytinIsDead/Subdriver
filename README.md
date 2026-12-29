@@ -2,7 +2,7 @@
 
 Subdriver sits between an upstream Piped API and Backflow. It forwards Piped routes, filters responses per household profile, stores playback progress, serves a small admin page at `/admin`, and exposes a music API called Riff for YouTube Music, SoundCloud, and Bandcamp.
 
-It does not scrape YouTube HTML by itself and does not include Piped or NewPipe code. It reaches Piped only through HTTP, and uses a small custom YouTube client for video and stream data (see [YouTube video parser](#youtube-video-parser)). That client opens the YouTube home page once per session to read cookies, visitor data, and the current client version.
+It does not scrape YouTube HTML by itself and does not include Piped or NewPipe code. It reaches Piped only through HTTP, and uses a small custom YouTube client for video and stream data (see [YouTube video parser](#youtube-video-parser)). That client opens the YouTube home page once per session to read visitor data.
 
 License: Apple Public Source License 2.0. See `LICENSE.md`.
 
@@ -220,17 +220,20 @@ Sources:
 
 ## YouTube video parser
 
-Subdriver has a small custom client in `youtube/` for video and stream data. It calls YouTube's InnerTube endpoints `POST https://www.youtube.com/youtubei/v1/player` and `.../next` with public app client settings (`ANDROID`, `ANDROID_VR`, `IOS`) and falls back to a `WEB` client, and maps the reply to Piped's JSON shapes. It needs no API key and reads no HTML pages. The client settings are constants in `YouTubeClient`; YouTube can change them without notice.
+Subdriver has a small custom client in `youtube/` for video and stream data. It calls YouTube's InnerTube endpoints `POST https://www.youtube.com/youtubei/v1/player` and `.../next` with public device client settings and maps the reply to Piped's JSON shapes. It needs no API key and reads no HTML pages. The client settings are constants in `YouTubeClient`; YouTube can change them without notice.
+
+Player requests try these clients in order: `VISIONOS`, `ANDROID_VR`, `ANDROID`, `IOS`, and `IOS_PRODUCER`. These device clients return stream URLs that a player can open without a PO token. Browser (`WEB`) clients are not used: their stream URLs need a PO token from YouTube's page scripts, and players get HTTP 403 errors without one.
 
 To look like a normal client and reduce rate limits:
 
-- On first use it opens one home page session (`GET https://www.youtube.com/` with a Chrome user agent and browser headers). It keeps the cookies, `visitorData`, and the current `INNERTUBE_CLIENT_VERSION` from that reply for up to 6 hours.
-- It sends client headers (`User-Agent`, `X-Youtube-Client-Name`, `X-Youtube-Client-Version`, `X-Goog-Visitor-Id`) and puts `visitorData` in each request context. The `WEB` fallback also sends `Origin`, `Referer`, `Sec-Fetch-*`, `sec-ch-ua`, `Cookie`, and the browser content type headers.
+- On first use it opens one home page session (`GET https://www.youtube.com/` with a Chrome user agent and browser headers). It keeps the `visitorData` from that reply for up to 6 hours.
+- It sends client headers (`User-Agent`, `X-Youtube-Client-Name`, `X-Youtube-Client-Version`, `X-Goog-Visitor-Id`) and puts `visitorData` in each request context.
 - It remembers the client that last answered and tries that one first. A client that gets HTTP 429 or 403, or a bot-check reply, is skipped for 60 seconds; the wait doubles on each repeat, up to 15 minutes.
 - It keeps at least 250 ms between YouTube requests.
+- Before it returns a stream, it checks that the first stream URL answers on YouTube's CDN with a one-byte range request. A URL that returns an error is not sent to the player; the next client is tried instead.
 - It caches each video reply for 2 minutes (up to 200 videos) and gives each caller its own copy, so filters for one profile do not change the cache.
 
-These steps lower the chance of rate limits, but they cannot guarantee it. The `WEB` client often needs a PO token from YouTube's page scripts; here the app clients answer first, and a failed `WEB` try is just skipped. Subdriver does not solve CAPTCHAs or forge PO tokens.
+These steps lower the chance of rate limits, but they cannot guarantee it. Subdriver does not solve CAPTCHAs or forge PO tokens. When every client fails or returns streams that do not play, Subdriver tries Piped or returns `502 UPSTREAM_UNAVAILABLE` with the YouTube reason.
 
 It is used for:
 
@@ -326,7 +329,7 @@ Limits of Piped data:
 
 - `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
 - `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers and a local fake YouTube server. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, token revocation, the Riff YouTube Music flow, and the custom YouTube video and Riff flow with no Piped instances.
-- `YouTubeClientTest` covers the custom YouTube parser against a local fake server: client retry after a bot check, Piped-shaped video and stream mapping, related items, age-gated replies, missing videos, and the short reply cache.
+- `YouTubeClientTest` covers the custom YouTube parser against a local fake server: client retry after a bot check, skipping a client whose stream URL returns 403, no browser client, Piped-shaped video and stream mapping, related items, age-gated replies, missing videos, and the short reply cache.
 - `RiffProviderTest` covers Bandcamp search/page parsing and SoundCloud token reuse and track mapping against a local fake API server. SoundCloud streaming needs real credentials; it is not covered by live tests.
 - `MdnsAdvertiserTest` checks the DNS-SD service type, instance name, port, and TXT fields. Live multicast discovery is not covered by the unit suite.
 
@@ -341,7 +344,7 @@ Limits of Piped data:
 - Deleting a profile also deletes its rules, progress, upstream token, and auth tokens.
 - Riff SoundCloud streaming prefers `preview_mp3_128_url` (progressive MP3) and falls back to SoundCloud HLS URLs. HLS playback depends on the client. SoundCloud API access needs an app registered with SoundCloud (Artist Pro subscription required as of 2026).
 - Riff Bandcamp support is unofficial and reads public pages; it can break when Bandcamp changes markup.
-- The custom YouTube client uses public InnerTube clients that YouTube can change or block. Its browser-like session, request spacing, client cooldowns, and short reply cache reduce rate limits, but they cannot prevent them. A bot check or `429` reply moves to the next client; when all clients fail, the API returns `502 UPSTREAM_UNAVAILABLE` with the reason. Subdriver does not solve CAPTCHAs or forge PO tokens.
+- The custom YouTube client uses public InnerTube clients that YouTube can change or block. Its session, request spacing, client cooldowns, short reply cache, and stream URL check reduce rate limits and playback errors, but they cannot prevent them. A bot check, a `429` reply, or a stream URL that does not play moves to the next client; when all clients fail, the API returns `502 UPSTREAM_UNAVAILABLE` with the reason. Subdriver does not solve CAPTCHAs or forge PO tokens.
 
 ## Piped API references
 

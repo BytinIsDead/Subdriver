@@ -162,7 +162,7 @@ class SubdriverIntegrationTest {
                             "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/abc123/hqdefault.jpg"}]}
                           },
                           "streamingData": {"adaptiveFormats": [
-                            {"itag": 140, "url": "https://audio.example/custom.m4a",
+                            {"itag": 140, "url": "%MEDIA%",
                              "mimeType": "audio/mp4; codecs=\\"mp4a.40.2\\"", "bitrate": 128000}
                           ]}
                         }
@@ -170,7 +170,8 @@ class SubdriverIntegrationTest {
                 case "agevid" -> "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}";
                 default -> "{\"playabilityStatus\":{\"status\":\"ERROR\",\"reason\":\"Video unavailable\"}}";
             };
-            byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
+            String mediaUrl = "http://127.0.0.1:" + exchange.getLocalAddress().getPort() + "/media/custom.m4a";
+            byte[] bytes = reply.replace("%MEDIA%", mediaUrl).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, bytes.length);
             try (OutputStream output = exchange.getResponseBody()) {
@@ -184,6 +185,11 @@ class SubdriverIntegrationTest {
             try (OutputStream output = exchange.getResponseBody()) {
                 output.write(bytes);
             }
+        });
+        fakeYouTube.createContext("/media", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "audio/mp4");
+            exchange.sendResponseHeaders(206, -1);
+            exchange.close();
         });
         fakeYouTube.start();
         try {
@@ -216,7 +222,7 @@ class SubdriverIntegrationTest {
                 JsonNode videoJson = json(video);
                 assertEquals("Custom video", videoJson.get("title").asText());
                 assertEquals("Custom Channel", videoJson.get("uploader").asText());
-                assertEquals("https://audio.example/custom.m4a",
+                assertEquals(youtubeBase + "/media/custom.m4a",
                         videoJson.get("audioStreams").get(0).get("url").asText());
                 assertTrue(videoJson.get("relatedStreams").isArray());
                 assertTrue(video.headers().firstValue("Content-Type").orElse("").contains("application/json"));
@@ -237,7 +243,7 @@ class SubdriverIntegrationTest {
 
                 Response stream = call("GET", "/riff/v1/stream/youtube_music/abc123", null, token);
                 assertEquals(302, stream.status(), stream.body());
-                assertEquals("https://audio.example/custom.m4a", stream.headers().firstValue("Location").orElse(""));
+                assertEquals(youtubeBase + "/media/custom.m4a", stream.headers().firstValue("Location").orElse(""));
 
                 Response blockedTrack = call("GET", "/riff/v1/tracks/youtube_music/agevid", null, token);
                 assertEquals(403, blockedTrack.status(), blockedTrack.body());

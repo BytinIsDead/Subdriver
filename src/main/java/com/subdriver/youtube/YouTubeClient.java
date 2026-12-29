@@ -9,6 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -22,33 +23,31 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Custom YouTube client for video and stream data. It calls YouTube's InnerTube web endpoints
+ * Custom YouTube client for video and stream data. It calls YouTube's InnerTube endpoints
  * (player and next) and maps the reply to Piped's JSON shapes. It does not scrape HTML pages
  * and does not use an API key. Piped stays the source for search, feeds, channels, playlists,
  * comments, and the other routes.
  *
  * <p>To stay closer to a normal client and avoid rate limits, the client opens one browser-like
- * home page session (cookies, visitor data, current web client version), sends realistic
- * headers, remembers the client that last worked, pauses between requests, cools down a client
- * after a 429, 403, or bot check, and caches video replies for a short time.</p>
+ * home page session (visitor data), sends realistic headers, remembers the client that last
+ * worked, pauses between requests, cools down a client after a 429, 403, or bot check, checks
+ * that a stream URL answers before it goes to a player, and caches video replies for a short
+ * time.</p>
  */
 public final class YouTubeClient {
     private static final Logger log = LoggerFactory.getLogger(YouTubeClient.class);
     private static final String PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
     private static final String NEXT_URL = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     private static final String HOMEPAGE_URL = "https://www.youtube.com/";
-    private static final String BROWSER_USER_AGENT =
+    private static final String HOMEPAGE_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final String DEFAULT_WEB_VERSION = "2.20261222.00.00";
     private static final Pattern VIDEO_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern CODECS = Pattern.compile("codecs=\"([^\"]+)\"");
     private static final Pattern VISITOR_DATA = Pattern.compile("\"visitorData\":\"([^\"]+)\"");
-    private static final Pattern CLIENT_VERSION = Pattern.compile("\"INNERTUBE_CLIENT_VERSION\":\"([^\"]+)\"");
     private static final long MIN_REQUEST_GAP_NANOS = Duration.ofMillis(250).toNanos();
     private static final long CACHE_TTL_MILLIS = Duration.ofMinutes(2).toMillis();
     private static final int CACHE_MAX_ENTRIES = 200;
@@ -58,11 +57,19 @@ public final class YouTubeClient {
     private static final long COOLDOWN_MAX_MILLIS = 15 * 60_000L;
 
     private record Client(int clientId, String clientName, String clientVersion, String userAgent, ObjectNode fields) {
-        boolean browser() {
-            return "WEB".equals(clientName);
-        }
     }
 
+    // Device clients that return stream URLs a player can open without a PO token. VISIONOS is
+    // tried first; the others cover videos it cannot serve, such as videos made for kids.
+    // Browser clients are not used: their stream URLs need a PO token and give 403 errors.
+    private static final Client VISIONOS = client(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            "VISIONOS", 101, "1.02", fields -> {
+                fields.put("deviceMake", "Apple");
+                fields.put("deviceModel", "RealityDevice17,1");
+                fields.put("osName", "visionOS");
+                fields.put("osVersion", "26.5.23O471");
+            });
     private static final Client ANDROID = client(
             "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip",
             "ANDROID", 3, "20.10.38", fields -> {
@@ -87,6 +94,14 @@ public final class YouTubeClient {
                 fields.put("osName", "iPhone");
                 fields.put("osVersion", "17.4.0.21E219");
             });
+    private static final Client IOS_PRODUCER = client(
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            "IOS_PRODUCER", 92, "0.147.945", fields -> {
+                fields.put("deviceMake", "Apple");
+                fields.put("deviceModel", "iPhone16,2");
+                fields.put("osName", "iPhone");
+                fields.put("osVersion", "18.3.2.22D82");
+            });
 
     private final HttpClient http;
     private final Duration timeout;
@@ -96,7 +111,6 @@ public final class YouTubeClient {
     private final List<Client> clients;
     private final long[] cooldownUntil;
     private final int[] rateLimitHits;
-    private final Map<String, String> cookies = new ConcurrentHashMap<>();
     private final Map<String, CacheEntry> cache = Collections.synchronizedMap(
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
@@ -107,7 +121,6 @@ public final class YouTubeClient {
 
     private volatile int preferredClient;
     private volatile String visitorData = "";
-    private volatile String webClientVersion = DEFAULT_WEB_VERSION;
     private volatile long sessionFetchedNanos;
     private long lastRequestNanos;
 
@@ -126,18 +139,9 @@ public final class YouTubeClient {
         this.playerUrl = playerUrl;
         this.nextUrl = nextUrl;
         this.homepageUrl = homepageUrl;
-        this.clients = List.of(ANDROID, ANDROID_VR, IOS, webClient(DEFAULT_WEB_VERSION));
+        this.clients = List.of(VISIONOS, ANDROID_VR, ANDROID, IOS, IOS_PRODUCER);
         this.cooldownUntil = new long[clients.size()];
         this.rateLimitHits = new int[clients.size()];
-    }
-
-    private static Client webClient(String version) {
-        ObjectNode fields = Json.MAPPER.createObjectNode();
-        fields.put("clientName", "WEB");
-        fields.put("clientVersion", version);
-        fields.put("hl", "en");
-        fields.put("gl", "US");
-        return new Client(1, "WEB", version, BROWSER_USER_AGENT, fields);
     }
 
     /**
@@ -189,14 +193,14 @@ public final class YouTubeClient {
                 rateLimited = true;
                 continue;
             }
-            Client client = index == clients.size() - 1 ? webClient(webClientVersion) : clients.get(index);
+            Client client = clients.get(index);
             ObjectNode body = baseBody(client);
             body.put("videoId", id);
             body.put("contentCheckOk", true);
             body.put("racyCheckOk", true);
             Reply reply;
             try {
-                reply = post(client, playerUrl, body, id);
+                reply = post(client, playerUrl, body);
             } catch (IOException e) {
                 lastFailure = "YouTube player request failed.";
                 continue;
@@ -219,10 +223,15 @@ public final class YouTubeClient {
             String status = playability.path("status").asText("");
             String reason = playability.path("reason").asText("");
             if ("OK".equals(status)) {
+                ObjectNode stream = buildStream(id, root, false);
+                if (!streamsPlayable(client, stream)) {
+                    lastFailure = "YouTube returned streams that do not play.";
+                    continue;
+                }
                 preferredClient = index;
                 rateLimitHits[index] = 0;
                 cooldownUntil[index] = 0;
-                return buildStream(id, root, false);
+                return stream;
             }
             if (isRateLimit(status, reason)) {
                 markCooldown(index, reply.status());
@@ -257,9 +266,8 @@ public final class YouTubeClient {
     }
 
     /**
-     * Opens a browser-like home page session once per process window. Cookies, visitor data, and
-     * the current web client version come from the reply. Failures are ignored so video requests
-     * still run with the default client settings.
+     * Opens a browser-like home page session once per process window to read visitor data.
+     * Failures are ignored so video requests still run with the default client settings.
      */
     private synchronized void ensureSession() {
         if (homepageUrl == null || homepageUrl.isBlank()) {
@@ -279,7 +287,7 @@ public final class YouTubeClient {
             for (int hop = 0; hop < 3 && uri != null; hop++) {
                 HttpRequest request = HttpRequest.newBuilder(uri)
                         .timeout(timeout)
-                        .header("User-Agent", BROWSER_USER_AGENT)
+                        .header("User-Agent", HOMEPAGE_USER_AGENT)
                         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
                         .header("Accept-Language", "en-US,en;q=0.9")
                         .header("Upgrade-Insecure-Requests", "1")
@@ -290,12 +298,10 @@ public final class YouTubeClient {
                         .header("sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\", \"Google Chrome\";v=\"131\"")
                         .header("sec-ch-ua-mobile", "?0")
                         .header("sec-ch-ua-platform", "\"Windows\"")
-                        .header("Cookie", cookieHeader())
                         .GET()
                         .build();
                 pace();
                 HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-                captureCookies(response);
                 int status = response.statusCode();
                 if (status >= 300 && status < 400) {
                     String location = response.headers().firstValue("Location").orElse(null);
@@ -312,10 +318,6 @@ public final class YouTubeClient {
                 Matcher visitor = VISITOR_DATA.matcher(html);
                 if (visitor.find()) {
                     visitorData = visitor.group(1);
-                }
-                Matcher version = CLIENT_VERSION.matcher(html);
-                if (version.find()) {
-                    webClientVersion = version.group(1);
                 }
                 return;
             }
@@ -337,7 +339,7 @@ public final class YouTubeClient {
         body.put("racyCheckOk", true);
         JsonNode root;
         try {
-            Reply reply = post(ANDROID_VR, nextUrl, body, id);
+            Reply reply = post(ANDROID_VR, nextUrl, body);
             if (reply.status() == 429 || reply.status() == 403) {
                 return null;
             }
@@ -616,13 +618,10 @@ public final class YouTubeClient {
             node.put("visitorData", visitor);
         }
         context.set("client", node);
-        if (client.browser()) {
-            body.putObject("user").put("lockedSafetyMode", false);
-        }
         return body;
     }
 
-    private Reply post(Client client, String url, ObjectNode body, String videoId) throws IOException, InterruptedException {
+    private Reply post(Client client, String url, ObjectNode body) throws IOException, InterruptedException {
         pace();
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
                 .timeout(timeout)
@@ -630,33 +629,14 @@ public final class YouTubeClient {
                 .header("User-Agent", client.userAgent())
                 .header("X-Youtube-Client-Name", Integer.toString(client.clientId()))
                 .header("X-Youtube-Client-Version", client.clientVersion())
+                .header("Accept", "application/json")
+                .header("X-Goog-Api-Format-Version", "1")
                 .POST(HttpRequest.BodyPublishers.ofString(Json.write(body), StandardCharsets.UTF_8));
         String visitor = visitorData;
         if (visitor != null && !visitor.isEmpty()) {
             builder.header("X-Goog-Visitor-Id", visitor);
         }
-        if (client.browser()) {
-            builder.header("Accept", "application/json, text/plain, */*")
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .header("X-Goog-Api-Format-Version", "2")
-                    .header("Origin", "https://www.youtube.com")
-                    .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
-                    .header("Sec-Fetch-Site", "same-origin")
-                    .header("Sec-Fetch-Mode", "cors")
-                    .header("Sec-Fetch-Dest", "empty")
-                    .header("sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\", \"Google Chrome\";v=\"131\"")
-                    .header("sec-ch-ua-mobile", "?0")
-                    .header("sec-ch-ua-platform", "\"Windows\"");
-            String cookie = cookieHeader();
-            if (!cookie.isEmpty()) {
-                builder.header("Cookie", cookie);
-            }
-        } else {
-            builder.header("Accept", "application/json")
-                    .header("X-Goog-Api-Format-Version", "1");
-        }
         HttpResponse<String> response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        captureCookies(response);
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
             return new Reply(status, null);
@@ -665,37 +645,51 @@ public final class YouTubeClient {
         return new Reply(status, node != null && node.isObject() ? node : null);
     }
 
-    private void captureCookies(HttpResponse<?> response) {
-        List<String> values = response.headers().allValues("Set-Cookie");
-        for (String value : values) {
-            int semicolon = value.indexOf(';');
-            String pair = semicolon >= 0 ? value.substring(0, semicolon) : value;
-            int equals = pair.indexOf('=');
-            if (equals <= 0) {
-                continue;
+    /**
+     * Checks that the first stream URL answers on YouTube's CDN before a player gets it. A URL
+     * from a client that YouTube wants a PO token for returns HTTP 403 here, so the next client
+     * is tried instead. A 2xx reply is data and a 3xx reply is a redirect to a stream host.
+     */
+    private boolean streamsPlayable(Client client, ObjectNode stream) {
+        String url = firstStreamUrl(stream);
+        if (url == null) {
+            return false;
+        }
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(timeout)
+                    .header("User-Agent", client.userAgent())
+                    .header("Range", "bytes=0-0")
+                    .GET()
+                    .build();
+            HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream body = response.body()) {
+                int status = response.statusCode();
+                return status >= 200 && status < 400;
             }
-            String name = pair.substring(0, equals).trim();
-            String cookieValue = pair.substring(equals + 1).trim();
-            if (name.isEmpty() || cookieValue.isEmpty() || cookieValue.equals("deleted")) {
-                cookies.remove(name);
-            } else {
-                cookies.put(name, cookieValue);
-            }
+        } catch (IOException e) {
+            // The probe could not reach the CDN. Let the player try the URL itself.
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
-    private String cookieHeader() {
-        if (cookies.isEmpty()) {
-            return "";
-        }
-        StringBuilder header = new StringBuilder();
-        for (Map.Entry<String, String> entry : cookies.entrySet()) {
-            if (header.length() > 0) {
-                header.append("; ");
+    private static String firstStreamUrl(ObjectNode stream) {
+        for (String field : List.of("audioStreams", "videoStreams")) {
+            JsonNode array = stream.get(field);
+            if (array != null && array.isArray() && !array.isEmpty()) {
+                String url = VideoMetadata.text(array.get(0), "url");
+                if (url != null && !url.isBlank()) {
+                    return url;
+                }
             }
-            header.append(entry.getKey()).append('=').append(entry.getValue());
         }
-        return header.toString();
+        String hls = VideoMetadata.text(stream, "hls");
+        return hls == null || hls.isBlank() ? null : hls;
     }
 
     /** Keeps a minimum gap between YouTube requests so bursts look less like a bot. */
