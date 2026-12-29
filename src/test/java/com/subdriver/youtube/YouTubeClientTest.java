@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
@@ -167,6 +168,22 @@ class YouTubeClientTest {
     }
 
     @Test
+    void sessionProvidesCookiesVisitorDataAndRegion() throws Exception {
+        List<String> playerBodies = new ArrayList<>();
+        String home = "<script>var ytcfg={\"GL\":\"FR\"};var x={\"visitorData\":\"VISITOR1\"};</script>";
+        try (FakeYouTube fake = new FakeYouTube(OK_PLAYER, OK_PLAYER, OK_NEXT, home, playerBodies)) {
+            ObjectNode video = fake.clientWithSession().fetchVideo("abc123");
+
+            assertEquals("Test video", video.get("title").asText());
+            JsonNode client = Json.MAPPER.readTree(playerBodies.get(0)).path("context").path("client");
+            assertEquals("FR", client.path("gl").asText());
+            assertEquals("VISITOR1", client.path("visitorData").asText());
+            assertTrue(fake.cookieHeaders.get(0).contains("VISITOR_INFO1_LIVE=cookie123"));
+            assertEquals("VISITOR1", fake.visitorHeaders.get(0));
+        }
+    }
+
+    @Test
     void reusesRecentVideoReply(@TempDir Path tempDir) throws Exception {
         List<String> playerBodies = new ArrayList<>();
         try (FakeYouTube fake = new FakeYouTube(OK_PLAYER, OK_PLAYER, OK_NEXT, playerBodies)) {
@@ -222,18 +239,38 @@ class YouTubeClientTest {
     private static final class FakeYouTube implements AutoCloseable {
         private final HttpServer server;
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+        private final List<String> cookieHeaders = new ArrayList<>();
+        private final List<String> visitorHeaders = new ArrayList<>();
         private String mediaBase;
 
         FakeYouTube(String firstPlayer, String secondPlayer, String next, List<String> playerBodies) throws IOException {
+            this(firstPlayer, secondPlayer, next, null, playerBodies);
+        }
+
+        FakeYouTube(String firstPlayer, String secondPlayer, String next, String homepage,
+                    List<String> playerBodies) throws IOException {
             AtomicInteger playerCalls = new AtomicInteger();
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/player", exchange -> {
                 String request = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                 playerBodies.add(request);
+                cookieHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("Cookie")));
+                visitorHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("X-Goog-Visitor-Id")));
                 String reply = playerCalls.getAndIncrement() == 0 ? firstPlayer : secondPlayer;
                 respond(exchange, reply.replace("%MEDIA%", mediaBase));
             });
             server.createContext("/next", exchange -> respond(exchange, next));
+            if (homepage != null) {
+                server.createContext("/home", exchange -> {
+                    exchange.getResponseHeaders().add("Set-Cookie", "VISITOR_INFO1_LIVE=cookie123; Path=/; HttpOnly");
+                    byte[] bytes = homepage.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "text/html");
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    try (OutputStream output = exchange.getResponseBody()) {
+                        output.write(bytes);
+                    }
+                });
+            }
             server.createContext("/media", exchange -> {
                 String path = exchange.getRequestURI().getPath();
                 exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
@@ -251,6 +288,11 @@ class YouTubeClientTest {
         YouTubeClient client() {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
             return new YouTubeClient(http, Duration.ofSeconds(3), base + "/player", base + "/next");
+        }
+
+        YouTubeClient clientWithSession() {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            return new YouTubeClient(http, Duration.ofSeconds(3), base + "/player", base + "/next", base + "/home");
         }
 
         private static void respond(HttpExchange exchange, String body) throws IOException {

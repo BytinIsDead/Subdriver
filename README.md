@@ -2,7 +2,7 @@
 
 Subdriver sits between an upstream Piped API and Backflow. It forwards Piped routes, filters responses per household profile, stores playback progress, serves a small admin page at `/admin`, and exposes a music API called Riff for YouTube Music, SoundCloud, and Bandcamp.
 
-It does not scrape YouTube HTML by itself and does not include Piped or NewPipe code. It reaches Piped only through HTTP, and uses a small custom YouTube client for video and stream data (see [YouTube video parser](#youtube-video-parser)). That client opens the YouTube home page once per session to read visitor data.
+It does not scrape YouTube HTML by itself and does not include Piped or NewPipe code. It reaches Piped only through HTTP, and uses a small custom YouTube client for video and stream data (see [YouTube video parser](#youtube-video-parser)). That client opens the YouTube home page once per session to read cookies, visitor data, and the region.
 
 License: Apple Public Source License 2.0. See `LICENSE.md`.
 
@@ -226,8 +226,8 @@ Player requests try these clients in order: `VISIONOS`, `ANDROID_VR`, `ANDROID`,
 
 To look like a normal client and reduce rate limits:
 
-- On first use it opens one home page session (`GET https://www.youtube.com/` with a Chrome user agent and browser headers). It keeps the `visitorData` from that reply for up to 6 hours.
-- It sends client headers (`User-Agent`, `X-Youtube-Client-Name`, `X-Youtube-Client-Version`, `X-Goog-Visitor-Id`) and puts `visitorData` in each request context.
+- On first use it opens one home page session (`GET https://www.youtube.com/` with a Chrome user agent and browser headers). It keeps the cookies, `visitorData`, and the region (`GL`) from that reply for up to 6 hours.
+- It sends the session cookies and client headers (`User-Agent`, `X-Youtube-Client-Name`, `X-Youtube-Client-Version`, `X-Goog-Visitor-Id`), puts `visitorData` in each request context, and uses the session region (`gl`) for every client so results follow the server's country. Without a session it uses the Java default locale country, else `US`.
 - It remembers the client that last answered and tries that one first. A client that gets HTTP 429 or 403, or a bot-check reply, is skipped for 60 seconds; the wait doubles on each repeat, up to 15 minutes.
 - It keeps at least 250 ms between YouTube requests.
 - Before it returns a stream, it checks that the first stream URL answers on YouTube's CDN with a one-byte range request. A URL that returns an error is not sent to the player; the next client is tried instead.
@@ -329,7 +329,7 @@ Limits of Piped data:
 
 - `AgeRatingFilterTest` covers tiers, keyword and channel matching, and feed cleanup checks.
 - `SubdriverIntegrationTest` runs the real router and schema against two local fake Piped servers and a local fake YouTube server. It covers setup, roles, instance management, health checks (including rejecting an HTML frontend), PIN login, failover, filtering (search, feed, channel, channel tabs, handle URLs, playlists), direct `403` responses, progress, watched filtering, RSS and raw-route passthrough, upstream tokens, profile edits, logout, token revocation, the Riff YouTube Music flow, and the custom YouTube video and Riff flow with no Piped instances.
-- `YouTubeClientTest` covers the custom YouTube parser against a local fake server: client retry after a bot check, skipping a client whose stream URL returns 403, no browser client, Piped-shaped video and stream mapping, related items, age-gated replies, missing videos, and the short reply cache.
+- `YouTubeClientTest` covers the custom YouTube parser against a local fake server: client retry after a bot check, skipping a client whose stream URL returns 403, no browser client, session cookies, visitor data and region from the home page, Piped-shaped video and stream mapping, related items, age-gated replies, missing videos, and the short reply cache.
 - `RiffProviderTest` covers Bandcamp search/page parsing and SoundCloud token reuse and track mapping against a local fake API server. SoundCloud streaming needs real credentials; it is not covered by live tests.
 - `MdnsAdvertiserTest` checks the DNS-SD service type, instance name, port, and TXT fields. Live multicast discovery is not covered by the unit suite.
 

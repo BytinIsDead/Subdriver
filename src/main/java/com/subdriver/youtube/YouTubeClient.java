@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,7 +34,8 @@ import java.util.regex.Pattern;
  * comments, and the other routes.
  *
  * <p>To stay closer to a normal client and avoid rate limits, the client opens one browser-like
- * home page session (visitor data), sends realistic headers, remembers the client that last
+ * home page session (cookies, visitor data, region), sends realistic headers, remembers the
+ * client that last
  * worked, pauses between requests, cools down a client after a 429, 403, or bot check, checks
  * that a stream URL answers before it goes to a player, and caches video replies for a short
  * time.</p>
@@ -48,6 +50,7 @@ public final class YouTubeClient {
     private static final Pattern VIDEO_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern CODECS = Pattern.compile("codecs=\"([^\"]+)\"");
     private static final Pattern VISITOR_DATA = Pattern.compile("\"visitorData\":\"([^\"]+)\"");
+    private static final Pattern REGION = Pattern.compile("\"[Gg][Ll]\":\"([A-Z]{2})\"");
     private static final long MIN_REQUEST_GAP_NANOS = Duration.ofMillis(250).toNanos();
     private static final long CACHE_TTL_MILLIS = Duration.ofMinutes(2).toMillis();
     private static final int CACHE_MAX_ENTRIES = 200;
@@ -111,6 +114,7 @@ public final class YouTubeClient {
     private final List<Client> clients;
     private final long[] cooldownUntil;
     private final int[] rateLimitHits;
+    private final Map<String, String> cookies = new ConcurrentHashMap<>();
     private final Map<String, CacheEntry> cache = Collections.synchronizedMap(
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
@@ -121,6 +125,7 @@ public final class YouTubeClient {
 
     private volatile int preferredClient;
     private volatile String visitorData = "";
+    private volatile String region = defaultRegion();
     private volatile long sessionFetchedNanos;
     private long lastRequestNanos;
 
@@ -133,7 +138,8 @@ public final class YouTubeClient {
         this(http, timeout, playerUrl, nextUrl, null);
     }
 
-    private YouTubeClient(HttpClient http, Duration timeout, String playerUrl, String nextUrl, String homepageUrl) {
+    /** Package-private for tests: supplies all endpoints, including the home page session. */
+    YouTubeClient(HttpClient http, Duration timeout, String playerUrl, String nextUrl, String homepageUrl) {
         this.http = http;
         this.timeout = timeout;
         this.playerUrl = playerUrl;
@@ -266,8 +272,9 @@ public final class YouTubeClient {
     }
 
     /**
-     * Opens a browser-like home page session once per process window to read visitor data.
-     * Failures are ignored so video requests still run with the default client settings.
+     * Opens a browser-like home page session once per process window. Cookies, visitor data, and
+     * the server's region (gl) come from the reply. Failures are ignored so video requests still
+     * run with the default client settings.
      */
     private synchronized void ensureSession() {
         if (homepageUrl == null || homepageUrl.isBlank()) {
@@ -285,7 +292,7 @@ public final class YouTubeClient {
         try {
             URI uri = URI.create(homepageUrl);
             for (int hop = 0; hop < 3 && uri != null; hop++) {
-                HttpRequest request = HttpRequest.newBuilder(uri)
+                HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                         .timeout(timeout)
                         .header("User-Agent", HOMEPAGE_USER_AGENT)
                         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
@@ -297,11 +304,15 @@ public final class YouTubeClient {
                         .header("Sec-Fetch-User", "?1")
                         .header("sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\", \"Google Chrome\";v=\"131\"")
                         .header("sec-ch-ua-mobile", "?0")
-                        .header("sec-ch-ua-platform", "\"Windows\"")
-                        .GET()
-                        .build();
+                        .header("sec-ch-ua-platform", "\"Windows\"");
+                String cookie = cookieHeader();
+                if (!cookie.isEmpty()) {
+                    builder.header("Cookie", cookie);
+                }
                 pace();
-                HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                HttpResponse<String> response = http.send(builder.GET().build(),
+                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                captureCookies(response);
                 int status = response.statusCode();
                 if (status >= 300 && status < 400) {
                     String location = response.headers().firstValue("Location").orElse(null);
@@ -318,6 +329,10 @@ public final class YouTubeClient {
                 Matcher visitor = VISITOR_DATA.matcher(html);
                 if (visitor.find()) {
                     visitorData = visitor.group(1);
+                }
+                Matcher regionMatcher = REGION.matcher(html);
+                if (regionMatcher.find()) {
+                    region = regionMatcher.group(1);
                 }
                 return;
             }
@@ -613,6 +628,8 @@ public final class YouTubeClient {
         ObjectNode body = Json.MAPPER.createObjectNode();
         ObjectNode context = body.putObject("context");
         ObjectNode node = client.fields().deepCopy();
+        node.put("hl", "en");
+        node.put("gl", region);
         String visitor = visitorData;
         if (visitor != null && !visitor.isEmpty()) {
             node.put("visitorData", visitor);
@@ -636,6 +653,10 @@ public final class YouTubeClient {
         if (visitor != null && !visitor.isEmpty()) {
             builder.header("X-Goog-Visitor-Id", visitor);
         }
+        String cookie = cookieHeader();
+        if (!cookie.isEmpty()) {
+            builder.header("Cookie", cookie);
+        }
         HttpResponse<String> response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
@@ -643,6 +664,40 @@ public final class YouTubeClient {
         }
         JsonNode node = Json.MAPPER.readTree(response.body());
         return new Reply(status, node != null && node.isObject() ? node : null);
+    }
+
+    private void captureCookies(HttpResponse<?> response) {
+        for (String value : response.headers().allValues("Set-Cookie")) {
+            int semicolon = value.indexOf(';');
+            String pair = semicolon >= 0 ? value.substring(0, semicolon) : value;
+            int equals = pair.indexOf('=');
+            if (equals <= 0) {
+                continue;
+            }
+            String name = pair.substring(0, equals).trim();
+            String cookieValue = pair.substring(equals + 1).trim();
+            if (name.isEmpty() || cookieValue.isEmpty() || cookieValue.equals("deleted")) {
+                cookies.remove(name);
+            } else {
+                cookies.put(name, cookieValue);
+            }
+        }
+    }
+
+    private String cookieHeader() {
+        StringBuilder header = new StringBuilder();
+        for (Map.Entry<String, String> entry : cookies.entrySet()) {
+            if (header.length() > 0) {
+                header.append("; ");
+            }
+            header.append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return header.toString();
+    }
+
+    private static String defaultRegion() {
+        String country = Locale.getDefault().getCountry();
+        return country != null && country.matches("[A-Z]{2}") ? country : "US";
     }
 
     /**
@@ -822,8 +877,6 @@ public final class YouTubeClient {
         ObjectNode fields = Json.MAPPER.createObjectNode();
         fields.put("clientName", clientName);
         fields.put("clientVersion", clientVersion);
-        fields.put("hl", "en");
-        fields.put("gl", "US");
         extra.accept(fields);
         return new Client(clientId, clientName, clientVersion, userAgent, fields);
     }
