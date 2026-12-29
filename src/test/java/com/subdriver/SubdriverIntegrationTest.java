@@ -139,8 +139,16 @@ class SubdriverIntegrationTest {
                 assertEquals("youtube_music", json(blocked).get("source").asText());
 
                 Response stream = call("GET", "/riff/v1/stream/youtube_music/song111", null, token);
-                assertEquals(302, stream.status(), stream.body());
-                assertEquals("https://audio.example/stream.mp3", stream.headers().firstValue("Location").orElse(""));
+                assertEquals(200, stream.status(), stream.body());
+                assertTrue(stream.headers().firstValue("Location").isEmpty());
+                assertTrue(stream.headers().firstValue("Content-Type").orElse("").contains("audio/mpeg"));
+                assertEquals("fake-audio", stream.body());
+
+                Response ranged = call("GET", "/riff/v1/stream/youtube_music/song111", null, token,
+                        Map.of("Range", "bytes=0-3"));
+                assertEquals(206, ranged.status(), ranged.body());
+                assertEquals("fake", ranged.body());
+                assertEquals("bytes 0-3/10", ranged.headers().firstValue("Content-Range").orElse(""));
             }
         }
     }
@@ -242,8 +250,9 @@ class SubdriverIntegrationTest {
                 assertEquals(200, json(track).get("durationSeconds").asInt());
 
                 Response stream = call("GET", "/riff/v1/stream/youtube_music/abc123", null, token);
-                assertEquals(302, stream.status(), stream.body());
-                assertEquals(youtubeBase + "/media/custom.m4a", stream.headers().firstValue("Location").orElse(""));
+                assertEquals(206, stream.status(), stream.body());
+                assertTrue(stream.headers().firstValue("Location").isEmpty());
+                assertTrue(stream.headers().firstValue("Content-Type").orElse("").contains("audio/mp4"));
 
                 Response blockedTrack = call("GET", "/riff/v1/tracks/youtube_music/agevid", null, token);
                 assertEquals(403, blockedTrack.status(), blockedTrack.body());
@@ -749,9 +758,15 @@ class SubdriverIntegrationTest {
     }
 
     private Response call(String method, String path, Object body, String token) throws Exception {
+        return call(method, path, body, token, Map.of());
+    }
+
+    private Response call(String method, String path, Object body, String token,
+                          Map<String, String> headers) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
                 .timeout(Duration.ofSeconds(10))
                 .header("Accept", "application/json");
+        headers.forEach(builder::header);
         if (token != null) {
             builder.header("Authorization", "Bearer " + token);
         }
@@ -854,8 +869,27 @@ class SubdriverIntegrationTest {
                 case "/clips/clip123" -> respond(exchange, 200, "{\"videoId\":\"okvid\"}", "application/json");
                 case "/streams/okvid" -> respond(exchange, 200, OK_STREAM_JSON, "application/json");
                 case "/streams/song111" -> respond(exchange, 200,
-                        "{\"title\":\"Allowed tune\",\"uploader\":\"Good Artist\",\"duration\":200,\"audioStreams\":[{\"url\":\"https://audio.example/stream.mp3\",\"bitrate\":160}]}",
+                        "{\"title\":\"Allowed tune\",\"uploader\":\"Good Artist\",\"duration\":200,\"audioStreams\":[{\"url\":\""
+                                + baseUrl() + "/media/stream.mp3\",\"bitrate\":160}]}",
                         "application/json");
+                case "/media/stream.mp3" -> {
+                    byte[] audio = "fake-audio".getBytes(StandardCharsets.UTF_8);
+                    String range = exchange.getRequestHeaders().getFirst("Range");
+                    exchange.getResponseHeaders().set("Content-Type", "audio/mpeg");
+                    exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+                    if ("bytes=0-3".equals(range)) {
+                        exchange.getResponseHeaders().set("Content-Range", "bytes 0-3/" + audio.length);
+                        exchange.sendResponseHeaders(206, 4);
+                        try (OutputStream output = exchange.getResponseBody()) {
+                            output.write(audio, 0, 4);
+                        }
+                    } else {
+                        exchange.sendResponseHeaders(200, audio.length);
+                        try (OutputStream output = exchange.getResponseBody()) {
+                            output.write(audio);
+                        }
+                    }
+                }
                 case "/streams/short111" -> respond(exchange, 200,
                         "{\"title\":\"Short tune\",\"uploader\":\"Good Artist\",\"duration\":30,\"audioStreams\":[{\"url\":\"https://audio.example/short.mp3\",\"bitrate\":128}]}",
                         "application/json");

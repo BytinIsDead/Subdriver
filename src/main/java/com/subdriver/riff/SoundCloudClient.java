@@ -111,28 +111,6 @@ public final class SoundCloudClient {
         throw last;
     }
 
-    public HttpResponse<InputStream> openStream(RiffStream stream, String range) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(stream.location()))
-                .timeout(timeout)
-                .header("User-Agent", userAgent)
-                .header("Accept", "*/*")
-                .GET();
-        if (stream.authorization() != null) {
-            builder.header("Authorization", stream.authorization());
-        }
-        if (range != null && !range.isBlank()) {
-            builder.header("Range", range);
-        }
-        try {
-            return http.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-        } catch (IOException e) {
-            throw new ApiException(502, "RIFF_STREAM_FAILED", "SoundCloud stream could not be reached.");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ApiException(502, "RIFF_STREAM_FAILED", "SoundCloud stream request was interrupted.");
-        }
-    }
-
     /** Follows redirects so the final media URL can be fetched with or without the OAuth header. */
     private RiffStream resolve(String rawUrl) {
         URI current;

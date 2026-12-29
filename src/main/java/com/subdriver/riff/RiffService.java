@@ -145,14 +145,14 @@ public final class RiffService {
     }
 
     public HttpResponse<InputStream> openStream(RiffStream stream, String range) {
-        if (stream.proxy()) {
-            return soundcloud.openStream(stream, range);
-        }
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(stream.location()))
                 .timeout(timeout)
                 .header("User-Agent", userAgent)
                 .header("Accept", "*/*")
                 .GET();
+        if (stream.authorization() != null && !stream.authorization().isBlank()) {
+            builder.header("Authorization", stream.authorization());
+        }
         if (range != null && !range.isBlank()) {
             builder.header("Range", range);
         }

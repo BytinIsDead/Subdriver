@@ -184,7 +184,7 @@ Riff is a small track API under `/riff/v1`. It uses the same profile tokens as P
 | `GET` | `/riff/v1/sources` | Lists sources and whether each is available |
 | `GET` | `/riff/v1/search?q=&source=&limit=` | Track search. `source` is optional; use `youtube_music`, `soundcloud`, `bandcamp`, or a comma list. `limit` is 1–25 per source (default 10) |
 | `GET` | `/riff/v1/tracks/{source}/{id}` | One track with metadata and a `streamUrl` |
-| `GET` | `/riff/v1/stream/{source}/{id}` | Sends the client to the audio. Piped and Bandcamp return `302`; SoundCloud is fetched through Subdriver |
+| `GET` | `/riff/v1/stream/{source}/{id}` | Sends the audio to the client. Bandcamp returns `302`; YouTube Music and SoundCloud are fetched through Subdriver |
 
 Search response:
 
@@ -238,7 +238,7 @@ These steps lower the chance of rate limits, but they cannot guarantee it. Subdr
 It is used for:
 
 - `GET /streams/{videoId}` (Piped passthrough): the custom client is tried first. If it fails, Subdriver tries the enabled Piped instances as before. When no Piped instance is enabled, the YouTube error is returned as `502 UPSTREAM_UNAVAILABLE`. A video that YouTube reports as missing returns `404 VIDEO_NOT_FOUND`.
-- Riff `GET /riff/v1/tracks/youtube_music/{id}` and `GET /riff/v1/stream/youtube_music/{id}`: custom client first, Piped as backup.
+- Riff `GET /riff/v1/tracks/youtube_music/{id}` and `GET /riff/v1/stream/youtube_music/{id}`: custom client first, Piped as backup. The stream route sends the audio through Subdriver, because YouTube ties the stream URL to the server's IP address.
 
 Piped stays the source for search, feeds, channels, playlists, comments, suggestions, sponsors, and every other passthrough route. Riff YouTube Music search still needs at least one enabled Piped instance.
 

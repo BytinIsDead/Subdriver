@@ -73,7 +73,7 @@ public final class PipedMusicClient {
         if (audio == null) {
             throw new ApiException(404, "RIFF_NO_STREAM", "No playable audio stream for this YouTube video.");
         }
-        return RiffStream.redirect(audio);
+        return RiffStream.proxy(audio, null);
     }
 
     /** Custom YouTube client first; Piped only when that client fails and an instance is enabled. */
